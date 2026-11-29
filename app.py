@@ -11582,19 +11582,20 @@ with _page_body_container:
             tot_u, base_gross, after_flv_cost = 0, 0.0, 0.0
             flv_disc_entries = []
             for _, _r in editor_df.iterrows():
+                _c = str(_r.get("Code") or "").strip()
                 _q = max(0, int(_r.get("Order Quantity") or 0))
                 _cp = float(_r.get("Unit Cost (₹)") or 0.0)
+                _mrp = float(FLAVOR_MAP.get(_c, {}).get("mrp", 0.0))
                 _dt = str(_r.get("Disc Type") or "%").strip()
                 _dv = max(0.0, float(_r.get("Flavour Disc") or 0.0))
                 if _dt == "%":
-                    _eff_cp = max(0.0, _cp * (1.0 - min(100.0, _dv) / 100.0))
+                    _eff_cp = max(0.0, _cp - (_mrp * min(100.0, _dv) / 100.0))
                 else:
                     _eff_cp = max(0.0, _cp - _dv)
                 tot_u += _q
                 base_gross += _q * _cp
                 after_flv_cost += _q * _eff_cp
                 if _dv > 0 and _q > 0:
-                    _c = str(_r.get("Code") or "").strip()
                     flv_disc_entries.append(f"{_c}:{_dv:g}%" if _dt == "%" else f"{_c}:₹{_dv:g}")
             flv_disc_total = max(0.0, base_gross - after_flv_cost)
             overall_disc_amt = after_flv_cost * (float(overall_disc_pct or 0.0) / 100.0)
