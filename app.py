@@ -2207,6 +2207,33 @@ def _cc_show_spends_modal(all_spends, tagged_expense_map):
                     st.rerun()
 
 
+@st.dialog("🧾 Ops Spend Breakdown", width="medium")
+def _cc_show_batch_ops_spend_modal(batch_id, spend_notes, spend_amount, dates_str):
+    st.markdown(
+        f"""
+        <div style="background:#FEF2F2;border:1px solid #FECACA;border-radius:10px;padding:10px 14px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <div>
+                <div style="font-size:11px;font-weight:800;color:#B91C1C;text-transform:uppercase;">Batch #{int(batch_id)} • {escape(str(dates_str))}</div>
+                <div style="font-size:12px;color:#7F1D1D;margin-top:2px;">Ops cash spends deducted from this handover batch</div>
+            </div>
+            <div style="font-size:18px;font-weight:900;color:#C43D17;">-{_cc_fmt_inr(spend_amount)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    raw_txt = str(spend_notes or "").strip()
+    if not raw_txt:
+        st.info("No itemised Ops spend notes were recorded for this batch.")
+        return
+    parts = [p.strip() for p in re.split(r"\s*[•;|\n]+\s*", raw_txt) if p.strip()]
+    for idx_p, part in enumerate(parts, 1):
+        st.markdown(
+            f"<div style='background:#FFFFFF;border:1px solid #E2E8F0;border-left:3.5px solid #DC2626;border-radius:8px;padding:8px 12px;margin-bottom:6px;font-size:13px;color:#1E293B;'>"
+            f"<b style='color:#991B1B;margin-right:6px;'>{idx_p}.</b>{escape(part)}</div>",
+            unsafe_allow_html=True,
+        )
+
+
 @st.dialog("📚 Recently Confirmed Collections (Admin 2)", width="large")
 def _cc_show_recent_collections_modal(recent_batches):
     if not recent_batches:
@@ -10684,6 +10711,7 @@ with _page_body_container:
                         "batchNotes": str(bm.get("notes") or "").strip() if bm else "",
                         "carts": [],
                         "dailyEntryIds": [],
+                        "dateGrossMap": {},
                     }
                 g = grouped[gkey]
                 g["salesDates"].add(dt_iso)
@@ -10692,6 +10720,10 @@ with _page_body_container:
                     g["carts"].append(cart_nm)
                 if de_id is not None:
                     g["dailyEntryIds"].append(de_id)
+                d_entry = g["dateGrossMap"].setdefault(dt_iso, {"salesDate": dt_iso, "cashCollected": 0.0, "carts": []})
+                d_entry["cashCollected"] = round(d_entry["cashCollected"] + amt, 2)
+                if cart_nm and cart_nm not in d_entry["carts"]:
+                    d_entry["carts"].append(cart_nm)
 
         all_groups = []
         for g in grouped.values():
@@ -10763,6 +10795,66 @@ with _page_body_container:
             key=lambda x: (x["salesDate"], x["batchId"] or 0),
             reverse=True,
         )
+        # Compute date-wise Gross / Spent / Net breakdown for each Ops-marked batch
+        for _mr in marked_rows:
+            _bid_m = int(_mr["batchId"])
+            _d_rows = sorted(_mr.get("dateGrossMap", {}).values(), key=lambda x: x["salesDate"], reverse=True)
+            _b_spends = []
+            for _sp in all_spends:
+                if _sp["batch_id"] == _bid_m and _sp["spent_by"] == "OPS_COORDINATOR":
+                    _sp_amt = float(_sp["allocated_amount"] if _sp["allocated_amount"] > 0.001 else _sp["amount"])
+                    if _sp_amt > 0.001:
+                        _b_spends.append({
+                            "id": _sp["id"],
+                            "spend_date": _sp["spend_date"],
+                            "remaining_amount": round(_sp_amt, 2),
+                            "notes": _sp["notes"],
+                        })
+            _b_spent_target = round(float(_mr.get("cashSpent") or 0.0), 2)
+            _b_spends_sum = round(sum(x["remaining_amount"] for x in _b_spends), 2)
+            if _b_spent_target > 0.001 and abs(_b_spends_sum - _b_spent_target) > 0.05:
+                _parsed_spends = []
+                _raw_notes_m = str(_mr.get("cashSpentNotes") or "")
+                for _p_idx, _seg in enumerate(re.split(r"\s*[•;|\n]+\s*", _raw_notes_m)):
+                    _m_dt = re.search(r"(\d{1,2}[- ][A-Za-z]{3}[- ]\d{4}|\d{4}-\d{2}-\d{2}).*?₹\s*([\d,]+(?:\.\d+)?)", _seg)
+                    if _m_dt:
+                        _parsed_spends.append({
+                            "id": _p_idx + 1,
+                            "spend_date": _m_dt.group(1),
+                            "remaining_amount": round(float(_m_dt.group(2).replace(",", "")), 2),
+                            "notes": _seg.strip(),
+                        })
+                _parsed_sum = round(sum(x["remaining_amount"] for x in _parsed_spends), 2)
+                if _parsed_spends and abs(_parsed_sum - _b_spent_target) <= 1.0:
+                    _b_spends = _parsed_spends
+                elif _b_spent_target - _b_spends_sum > 0.001:
+                    _fallback_dt = _d_rows[0]["salesDate"] if _d_rows else (_mr["salesDate"] or _mr["collectionDate"])
+                    _b_spends.append({
+                        "id": 999999,
+                        "spend_date": _fallback_dt,
+                        "remaining_amount": round(_b_spent_target - _b_spends_sum, 2),
+                        "notes": _raw_notes_m,
+                    })
+            if _d_rows and _b_spends:
+                _b_alloc = _cc_apportion_spends_to_sales_dates(
+                    _d_rows,
+                    _b_spends,
+                    date_getter=lambda x: x["salesDate"],
+                    gross_getter=lambda x: x["cashCollected"],
+                )
+            else:
+                _b_alloc = {}
+            _mr["dateBreakdown"] = []
+            for _di, _dr in enumerate(_d_rows):
+                _sp_v = float(_b_alloc.get(_di, {}).get("spent", 0.0))
+                _mr["dateBreakdown"].append({
+                    "salesDate": _dr["salesDate"],
+                    "carts": _dr["carts"],
+                    "cartCount": len(_dr["carts"]),
+                    "cashCollected": _dr["cashCollected"],
+                    "cashSpent": _sp_v,
+                    "netCash": max(0.0, round(_dr["cashCollected"] - _sp_v, 2)),
+                })
         # Stage 2 (With Admin 1 / Yogesh -> Handover to Admin 2 / Srilalitha)
         with_yogesh_confirmed_rows = sorted(
             [g for g in with_yogesh_all if g["handedOverTo"] == "YOGESH_CONFIRMED"],
@@ -10886,6 +10978,22 @@ with _page_body_container:
                 )
 
         with sum_right:
+            _last_adm2 = recent_batches[0] if recent_batches else None
+            if _last_adm2:
+                _la2_gross = float(_last_adm2.get("expected_amount") or 0.0)
+                _la2_ops = float(_last_adm2.get("cash_spent_amount") or 0.0)
+                _la2_a1 = float(_last_adm2.get("admin1_spent_amount") or 0.0)
+                _la2_amt = float(
+                    _last_adm2["actual_collected_amount"]
+                    if _last_adm2.get("actual_collected_amount") is not None
+                    else max(0.0, _la2_gross - _la2_ops - _la2_a1)
+                )
+                _la2_dt = _cc_fmt_date(_last_adm2.get("handed_over_date") or _last_adm2.get("collection_date"))
+                _la2_val_html = _cc_fmt_inr(_la2_amt)
+                _la2_sub_html = f"Last collected by Admin 2 (Srilalitha) • Batch #{int(_last_adm2['id'])} on {_la2_dt}"
+            else:
+                _la2_val_html = "—"
+                _la2_sub_html = "No batch collected by Admin 2 (Srilalitha) yet"
             st.markdown(
                 f"""
                 <div class="cc-card">
@@ -10893,9 +11001,9 @@ with _page_body_container:
                         <div class="cc-eyebrow">TWO-STAGE ADMIN CUSTODY PIPELINE</div>
                         <span class="cc-pill green">Live Custody</span>
                     </div>
-                    <div class="cc-big-num" style="color:#059669;">{_cc_fmt_inr(total_with_srilalitha)}</div>
-                    <div style="font-size:12px;color:#64748B;margin-top:2px;">Cumulative confirmed cash with Admin 2 (Srilalitha)</div>
-                    <div class="cc-kpi-row">
+                    <div class="cc-big-num" style="color:#059669;">{_la2_val_html}</div>
+                    <div style="font-size:12px;color:#64748B;margin-top:2px;">{escape(_la2_sub_html)}</div>
+                    <div class="cc-kpi-row" style="grid-template-columns:repeat(2,minmax(0,1fr));">
                         <div class="cc-kpi-tile amber">
                             <div class="cc-kpi-lbl" style="color:#B45309;">Stage 1 • Ops Marked</div>
                             <div class="cc-kpi-val" style="color:#B45309;">{_cc_fmt_inr(stage1_total_net)}</div>
@@ -10905,11 +11013,6 @@ with _page_body_container:
                             <div class="cc-kpi-lbl" style="color:#1D4ED8;">Admin 1 • Yogesh</div>
                             <div class="cc-kpi-val" style="color:#1E40AF;">{_cc_fmt_inr(total_with_yogesh_confirmed)}</div>
                             <div class="cc-kpi-sub">{len(with_yogesh_confirmed_rows)} batch(es) in hand</div>
-                        </div>
-                        <div class="cc-kpi-tile green">
-                            <div class="cc-kpi-lbl" style="color:#047857;">Admin 2 • Srilalitha</div>
-                            <div class="cc-kpi-val" style="color:#059669;">{_cc_fmt_inr(total_with_srilalitha)}</div>
-                            <div class="cc-kpi-sub">Confirmed total</div>
                         </div>
                     </div>
                 </div>
@@ -11120,13 +11223,67 @@ with _page_body_container:
                         unsafe_allow_html=True,
                     )
 
-                    notes_parts = []
-                    if r["cashSpentNotes"]:
-                        notes_parts.append(f"<b>Ops Spend Breakdown:</b> {escape(r['cashSpentNotes'])}")
+                    _b_date_rows = r.get("dateBreakdown") or []
+                    if _b_date_rows:
+                        _bd_trs = []
+                        for _dr in _b_date_rows:
+                            _d_carts = ", ".join(_dr["carts"]) if _dr["carts"] else f"{_dr['cartCount']} cart(s)"
+                            _d_has_sp = float(_dr["cashSpent"] or 0.0) > 0.001
+                            _d_sp_cls = "num cc-col-spent" if _d_has_sp else "num cc-col-spent-zero"
+                            _d_sp_txt = _cc_fmt_inr(_dr["cashSpent"]) if _d_has_sp else "-"
+                            _bd_trs.append(
+                                f"<tr>"
+                                f"<td><strong>{_cc_fmt_date(_dr['salesDate'])}</strong></td>"
+                                f"<td>{escape(_d_carts)}</td>"
+                                f"<td class='num cc-col-gross'>{_cc_fmt_inr(_dr['cashCollected'])}</td>"
+                                f"<td class='{_d_sp_cls}'>{_d_sp_txt}</td>"
+                                f"<td class='num cc-col-net'>{_cc_fmt_inr(_dr['netCash'])}</td>"
+                                f"</tr>"
+                            )
+                        _bd_tot_g = round(sum(_dr["cashCollected"] for _dr in _b_date_rows), 2)
+                        _bd_tot_s = round(sum(_dr["cashSpent"] for _dr in _b_date_rows), 2)
+                        _bd_tot_n = round(sum(_dr["netCash"] for _dr in _b_date_rows), 2)
+                        _bd_tot_s_txt = _cc_fmt_inr(_bd_tot_s) if _bd_tot_s > 0.001 else "-"
+                        _bd_trs.append(
+                            f"<tr class='cc-total-row'>"
+                            f"<td colspan='2'>TOTAL ({len(_b_date_rows)} date(s))</td>"
+                            f"<td class='num cc-col-gross'>{_cc_fmt_inr(_bd_tot_g)}</td>"
+                            f"<td class='num cc-col-spent'>{_bd_tot_s_txt}</td>"
+                            f"<td class='num cc-col-net'>{_cc_fmt_inr(_bd_tot_n)}</td>"
+                            f"</tr>"
+                        )
+                        st.markdown(
+                            f"""
+                            <div class="cc-table-wrap" style="margin-top:6px;margin-bottom:8px;">
+                                <table class="cc-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Sales Date</th>
+                                            <th>Carts</th>
+                                            <th class="num cc-col-gross">Gross</th>
+                                            <th class="num cc-col-spent">Spent</th>
+                                            <th class="num cc-col-net">Net</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {''.join(_bd_trs)}
+                                    </tbody>
+                                </table>
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
+
+                    if r["cashSpentNotes"] or spent_val > 0.001:
+                        _sp_btn_c1, _sp_btn_c2 = st.columns([1.4, 2.6])
+                        with _sp_btn_c1:
+                            if st.button("🧾 Ops Spend Breakdown", key=f"cc_s1_ops_spend_btn_{bid}", use_container_width=True):
+                                _cc_show_batch_ops_spend_modal(bid, r["cashSpentNotes"], spent_val, dates_str)
                     if r["batchNotes"]:
-                        notes_parts.append(f"<b>Ops Handover Notes:</b> {escape(r['batchNotes'])}")
-                    if notes_parts:
-                        st.markdown(f"<div class='cc-note-box'>{'<br>'.join(notes_parts)}</div>", unsafe_allow_html=True)
+                        st.markdown(
+                            f"<div class='cc-note-box'><b>Ops Handover Notes:</b> {escape(r['batchNotes'])}</div>",
+                            unsafe_allow_html=True,
+                        )
 
                     in_c1, in_c2 = st.columns([1.15, 2.2])
                     with in_c1:
