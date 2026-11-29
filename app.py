@@ -2461,7 +2461,11 @@ def show_whatsapp_order_confirmation():
     c1, c2 = st.columns(2)
     def save_po(status):
         notes = payload["notes"]
-        if payload["discount_pct"] > 0: notes = f"[Discount: {payload['discount_pct']:.2f}% | Final: ₹{payload['final_amount']:,.2f}] {notes}".strip()
+        f_disc_tag = payload.get("flavor_disc_tag", "")
+        if f_disc_tag:
+            notes = f"{f_disc_tag} {notes}".strip()
+        if payload["discount_pct"] > 0 or f_disc_tag:
+            notes = f"[Discount: {payload['discount_pct']:.2f}% | Final: ₹{payload['final_amount']:,.2f}] {notes}".strip()
         with db_conn.session as s:
             res = s.execute(text("INSERT INTO purchase_orders (order_date, expected_date, location, order_status, notes) VALUES (:od, :ed, :loc, :stat, :notes) RETURNING id;"), {"od": payload["order_date"], "ed": payload["expected_date"], "loc": payload["location"], "stat": status, "notes": notes})
             poid = res.scalar()
@@ -11574,9 +11578,61 @@ with _page_body_container:
         if st.session_state.get("po_success_message"):
             st.success(st.session_state.pop("po_success_message"))
 
-        if po_mode == "Create New Order":
-            pass
+        def _po_compute_totals(editor_df, overall_disc_pct):
+            tot_u, base_gross, after_flv_cost = 0, 0.0, 0.0
+            flv_disc_entries = []
+            for _, _r in editor_df.iterrows():
+                _q = max(0, int(_r.get("Order Quantity") or 0))
+                _cp = float(_r.get("Unit Cost (₹)") or 0.0)
+                _dt = str(_r.get("Disc Type") or "%").strip()
+                _dv = max(0.0, float(_r.get("Flavour Disc") or 0.0))
+                if _dt == "%":
+                    _eff_cp = max(0.0, _cp * (1.0 - min(100.0, _dv) / 100.0))
+                else:
+                    _eff_cp = max(0.0, _cp - _dv)
+                tot_u += _q
+                base_gross += _q * _cp
+                after_flv_cost += _q * _eff_cp
+                if _dv > 0 and _q > 0:
+                    _c = str(_r.get("Code") or "").strip()
+                    flv_disc_entries.append(f"{_c}:{_dv:g}%" if _dt == "%" else f"{_c}:₹{_dv:g}")
+            flv_disc_total = max(0.0, base_gross - after_flv_cost)
+            overall_disc_amt = after_flv_cost * (float(overall_disc_pct or 0.0) / 100.0)
+            final_amt = max(0.0, after_flv_cost - overall_disc_amt)
+            flv_tag = f"[FlavourDisc: {','.join(flv_disc_entries)}]" if flv_disc_entries else ""
+            return tot_u, base_gross, flv_disc_total, after_flv_cost, overall_disc_amt, final_amt, flv_tag
 
+        def _po_parse_flavor_discounts(notes_text):
+            parsed = {}
+            m = re.search(r"\[FlavourDisc:\s*([^\]]+)\]", str(notes_text or ""))
+            if not m:
+                return parsed, str(notes_text or "")
+            for tok in m.group(1).split(","):
+                tok = tok.strip()
+                if ":" not in tok:
+                    continue
+                k, v = tok.split(":", 1)
+                k, v = k.strip().upper(), v.strip()
+                try:
+                    if v.endswith("%"):
+                        parsed[k] = ("%", float(v[:-1]))
+                    elif v.startswith("₹"):
+                        parsed[k] = ("₹", float(v[1:]))
+                except Exception:
+                    pass
+            cleaned = re.sub(r"\[FlavourDisc:[^\]]*\]\s*", "", str(notes_text or "")).strip()
+            return parsed, cleaned
+
+        _po_col_cfg = {
+            "Flavour": st.column_config.TextColumn(disabled=True),
+            "Code": st.column_config.TextColumn(disabled=True, width="small"),
+            "Unit Cost (₹)": st.column_config.NumberColumn(format="₹%,.2f", disabled=True, width="small"),
+            "Order Quantity": st.column_config.NumberColumn(min_value=0, step=10, format="%d", width="small"),
+            "Disc Type": st.column_config.SelectboxColumn("Disc Type", options=["%", "₹"], required=True, width="small"),
+            "Flavour Disc": st.column_config.NumberColumn("Flavour Disc", min_value=0.0, step=0.5, format="%.2f", width="small"),
+        }
+
+        if po_mode == "Create New Order":
             c1, c2, c3, c4, c5 = st.columns([1.0, 1.0, 0.95, 1.0, 0.9], gap="small")
             with c1: order_date = st.date_input("Order Date", value=date.today(), key="new_po_order_date", format="DD-MM-YYYY")
             with c2: expected_date = st.date_input("Expected Delivery Date", value=date.today() + timedelta(days=2), key="new_po_exp_date", format="DD-MM-YYYY")
@@ -11588,21 +11644,26 @@ with _page_body_container:
             prefill_qty = st.session_state.get("po_prefill_quantities", {}) if st.session_state.get("po_prefill_active", False) else {}
             for code in FLAVOR_CODES:
                 f_info = FLAVOR_MAP[code]
-                grid_rows.append({"Flavour": f_info["name"], "Code": code, "Unit Cost (₹)": float(f_info["cost_price"]), "Order Quantity": int(prefill_qty.get(code, 0))})
+                grid_rows.append({
+                    "Flavour": f_info["name"],
+                    "Code": code,
+                    "Unit Cost (₹)": float(f_info["cost_price"]),
+                    "Order Quantity": int(prefill_qty.get(code, 0)),
+                    "Disc Type": "%",
+                    "Flavour Disc": 0.0,
+                })
 
-            po_editor_df = st.data_editor(pd.DataFrame(grid_rows), column_config={"Flavour": st.column_config.TextColumn(disabled=True), "Code": st.column_config.TextColumn(disabled=True), "Unit Cost (₹)": st.column_config.NumberColumn(format="₹%,.2f", disabled=True), "Order Quantity": st.column_config.NumberColumn(min_value=0, step=10, format="%d")}, hide_index=True, use_container_width=True, row_height=28, key="new_po_editor")
+            po_editor_df = st.data_editor(pd.DataFrame(grid_rows), column_config=_po_col_cfg, hide_index=True, use_container_width=True, row_height=28, key="new_po_editor")
 
-            total_units = int(po_editor_df["Order Quantity"].sum())
-            gross_cost = float(sum(po_editor_df["Order Quantity"] * po_editor_df["Unit Cost (₹)"]))
-            discount_amount = gross_cost * (discount_pct / 100.0)
-            final_amount = gross_cost - discount_amount
+            total_units, gross_cost, flv_disc_total, after_flv_cost, discount_amount, final_amount, flv_disc_tag = _po_compute_totals(po_editor_df, discount_pct)
 
             st.markdown("#### Dynamic Price & Discount Calculation")
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Total Ordered Units", f"{total_units} units")
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Ordered Units", f"{total_units}")
             m2.metric("Gross Cost", f"₹{gross_cost:,.2f}")
-            m3.metric(f"Discount ({discount_pct:.1f}%)", f"-₹{discount_amount:,.2f}")
-            m4.metric("Final Amount to Pay", f"₹{final_amount:,.2f}")
+            m3.metric("Flavour Disc", f"-₹{flv_disc_total:,.2f}")
+            m4.metric(f"Overall ({discount_pct:.1f}%)", f"-₹{discount_amount:,.2f}")
+            m5.metric("Final Amount", f"₹{final_amount:,.2f}")
 
             po_notes = st.text_input("Order Notes / Supplier Remarks (Optional)", key="new_po_notes", placeholder="e.g. Regular weekly replenishment order...")
 
@@ -11632,9 +11693,8 @@ with _page_body_container:
                     st.text(whatsapp_message)
                     if len(wa_digits) >= 10:
                         st.link_button("📲 Send Order to WhatsApp", f"https://wa.me/{wa_digits}?text={quote(whatsapp_message)}", use_container_width=True)
-                        pass
                         if st.button("✅ WhatsApp sent — Continue", use_container_width=True, key="wa_sent_continue"):
-                            st.session_state["wa_confirmation_payload"] = {"order_date": order_date, "expected_date": expected_date, "location": location, "discount_pct": float(discount_pct), "notes": po_notes.strip(), "total_units": total_units, "final_amount": final_amount, "items": [(str(row["Code"]), int(row["Order Quantity"])) for _, row in po_editor_df.iterrows() if int(row["Order Quantity"]) > 0]}
+                            st.session_state["wa_confirmation_payload"] = {"order_date": order_date, "expected_date": expected_date, "location": location, "discount_pct": float(discount_pct), "flavor_disc_tag": flv_disc_tag, "notes": po_notes.strip(), "total_units": total_units, "final_amount": final_amount, "items": [(str(row["Code"]), int(row["Order Quantity"])) for _, row in po_editor_df.iterrows() if int(row["Order Quantity"]) > 0]}
                             show_whatsapp_order_confirmation()
                     else:
                         st.caption("Enter a valid WhatsApp number to enable the WhatsApp button.")
@@ -11646,7 +11706,8 @@ with _page_body_container:
                     else:
                         try:
                             combined_notes = po_notes.strip()
-                            if discount_pct > 0: combined_notes = f"[Discount: {discount_pct:.2f}% | Final: ₹{final_amount:,.2f}] {combined_notes}".strip()
+                            if flv_disc_tag: combined_notes = f"{flv_disc_tag} {combined_notes}".strip()
+                            if discount_pct > 0 or flv_disc_tag: combined_notes = f"[Discount: {discount_pct:.2f}% | Final: ₹{final_amount:,.2f}] {combined_notes}".strip()
                             with db_conn.session as s:
                                 res = s.execute(text("INSERT INTO purchase_orders (order_date, expected_date, location, order_status, notes) VALUES (:od, :ed, :loc, :stat, :notes) RETURNING id;"), {"od": order_date, "ed": expected_date, "loc": location, "stat": order_status, "notes": combined_notes})
                                 new_poid = res.scalar()
@@ -11655,7 +11716,7 @@ with _page_body_container:
                                     if qty > 0: s.execute(text("INSERT INTO purchase_order_items (order_id, flavor_code, ordered_units) VALUES (:poid, :code, :qty);"), {"poid": new_poid, "code": row["Code"], "qty": qty})
                                 s.commit()
                             st.cache_data.clear()
-                            show_success_modal(f"Purchase Order #{new_poid} created successfully! Total: {total_units} units | Final Amount: ₹{final_amount:,.2f} ({discount_pct:.1f}% off).")
+                            show_success_modal(f"Purchase Order #{new_poid} created successfully! Total: {total_units} units | Final Amount: ₹{final_amount:,.2f}.")
                         except Exception as e: st.error(f"Could not save purchase order to database: {e}")
 
 
@@ -11674,6 +11735,7 @@ with _page_body_container:
                 if disc_match:
                     try: default_disc = float(re.search(r"([\d.]+)", disc_match.group(0)).group(1)); clean_notes = re.sub(r"\[Discount:[^\]]*\]\s*", "", existing_notes).strip()
                     except Exception: default_disc = 0.0
+                parsed_flv_discs, clean_notes = _po_parse_flavor_discounts(clean_notes)
 
                 c1, c2, c3 = st.columns(3)
                 with c1: e_order_date = st.date_input("Order Date", value=pd.to_datetime(loaded_po["order_date"]).date() if loaded_po.get("order_date") else date.today(), key=f"edit_po_od_{loaded_po_id}", format="DD-MM-YYYY")
@@ -11685,19 +11747,29 @@ with _page_body_container:
                 with c5: e_discount_pct = st.number_input("Overall Discount (%)", min_value=0.0, max_value=100.0, value=default_disc, step=0.5, format="%.2f", key=f"edit_po_disc_{loaded_po_id}")
 
                 items_by_code = {itm["code"]: itm.get("qty", 0) for itm in loaded_po.get("items", []) if isinstance(itm, dict) and "code" in itm} if loaded_po.get("items") and isinstance(loaded_po["items"], list) else {}
-                edit_grid_rows = [{"Flavour": FLAVOR_MAP[code]["name"], "Code": code, "Unit Cost (₹)": float(FLAVOR_MAP[code]["cost_price"]), "Order Quantity": int(items_by_code.get(code) or 0)} for code in FLAVOR_CODES]
+                edit_grid_rows = []
+                for code in FLAVOR_CODES:
+                    _fdt, _fdv = parsed_flv_discs.get(code, ("%", 0.0))
+                    edit_grid_rows.append({
+                        "Flavour": FLAVOR_MAP[code]["name"],
+                        "Code": code,
+                        "Unit Cost (₹)": float(FLAVOR_MAP[code]["cost_price"]),
+                        "Order Quantity": int(items_by_code.get(code) or 0),
+                        "Disc Type": _fdt,
+                        "Flavour Disc": float(_fdv),
+                    })
 
-                pass
-                po_edit_editor_df = st.data_editor(pd.DataFrame(edit_grid_rows), column_config={"Flavour": st.column_config.TextColumn(disabled=True), "Code": st.column_config.TextColumn(disabled=True), "Unit Cost (₹)": st.column_config.NumberColumn(format="₹%,.2f", disabled=True), "Order Quantity": st.column_config.NumberColumn(min_value=0, step=10, format="%d")}, hide_index=True, use_container_width=True, row_height=28, key=f"edit_po_editor_{loaded_po_id}")
+                po_edit_editor_df = st.data_editor(pd.DataFrame(edit_grid_rows), column_config=_po_col_cfg, hide_index=True, use_container_width=True, row_height=28, key=f"edit_po_editor_{loaded_po_id}")
 
-                e_total_units = int(po_edit_editor_df["Order Quantity"].sum())
-                e_gross_cost = float(sum(po_edit_editor_df["Order Quantity"] * po_edit_editor_df["Unit Cost (₹)"]))
-                e_discount_amount = e_gross_cost * (e_discount_pct / 100.0)
-                e_final_amount = e_gross_cost - e_discount_amount
+                e_total_units, e_gross_cost, e_flv_disc_total, e_after_flv_cost, e_discount_amount, e_final_amount, e_flv_disc_tag = _po_compute_totals(po_edit_editor_df, e_discount_pct)
 
                 st.markdown("#### Updated Order Summary")
-                em1, em2, em3, em4 = st.columns(4)
-                em1.metric("Total Ordered Units", f"{e_total_units} units"); em2.metric("Gross Cost", f"₹{e_gross_cost:,.2f}"); em3.metric(f"Discount ({e_discount_pct:.1f}%)", f"-₹{e_discount_amount:,.2f}"); em4.metric("Final Amount to Pay", f"₹{e_final_amount:,.2f}")
+                em1, em2, em3, em4, em5 = st.columns(5)
+                em1.metric("Ordered Units", f"{e_total_units}")
+                em2.metric("Gross Cost", f"₹{e_gross_cost:,.2f}")
+                em3.metric("Flavour Disc", f"-₹{e_flv_disc_total:,.2f}")
+                em4.metric(f"Overall ({e_discount_pct:.1f}%)", f"-₹{e_discount_amount:,.2f}")
+                em5.metric("Final Amount", f"₹{e_final_amount:,.2f}")
                 e_notes = st.text_input("Order Notes", value=clean_notes, key=f"edit_po_notes_{loaded_po_id}")
 
                 if st.button("💾 Update Purchase Order", type="primary", use_container_width=False, key="submit_upd_po_btn"):
@@ -11705,7 +11777,8 @@ with _page_body_container:
                     else:
                         try:
                             combined_edit_notes = e_notes.strip()
-                            if e_discount_pct > 0: combined_edit_notes = f"[Discount: {e_discount_pct:.2f}% | Final: ₹{e_final_amount:,.2f}] {combined_edit_notes}".strip()
+                            if e_flv_disc_tag: combined_edit_notes = f"{e_flv_disc_tag} {combined_edit_notes}".strip()
+                            if e_discount_pct > 0 or e_flv_disc_tag: combined_edit_notes = f"[Discount: {e_discount_pct:.2f}% | Final: ₹{e_final_amount:,.2f}] {combined_edit_notes}".strip()
                             with db_conn.session as s:
                                 s.execute(text("UPDATE purchase_orders SET order_date = :od, expected_date = :ed, location = :loc, order_status = :stat, notes = :notes WHERE id = :id;"), {"od": e_order_date, "ed": e_expected_date, "loc": e_location, "stat": e_status, "notes": combined_edit_notes, "id": loaded_po_id})
                                 s.execute(text("DELETE FROM purchase_order_items WHERE order_id = :id;"), {"id": loaded_po_id})
