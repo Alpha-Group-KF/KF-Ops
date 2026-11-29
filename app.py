@@ -2881,8 +2881,37 @@ def sync_daily_entry(entry_date, cart_name, added_map, closing_map, opening_map,
 
             s.commit()
 
+def get_cart_returned_to_freezer_map_for_date(cart_name, target_date):
+    """Return total units moved back from cart_name to Freezer on target_date by flavour code."""
+    res_map = {code: 0 for code in FLAVOR_CODES}
+    if db_conn is None or not cart_name or target_date is None:
+        return res_map
+    try:
+        df = db_conn.query(
+            """
+            SELECT
+                COALESCE(SUM(ml_units), 0) AS ml_units, COALESCE(SUM(mm_units), 0) AS mm_units,
+                COALESCE(SUM(ps_units), 0) AS ps_units, COALESCE(SUM(mn_units), 0) AS mn_units,
+                COALESCE(SUM(kb_units), 0) AS kb_units, COALESCE(SUM(bm_units), 0) AS bm_units,
+                COALESCE(SUM(sg_units), 0) AS sg_units, COALESCE(SUM(ch_units), 0) AS ch_units,
+                COALESCE(SUM(ra_units), 0) AS ra_units
+            FROM public.cart_to_freezer_logs
+            WHERE cart_name = :cart AND entry_date = :dt;
+            """,
+            params={"cart": cart_name, "dt": target_date},
+            ttl="30s",
+        )
+        if not df.empty:
+            for code in FLAVOR_CODES:
+                res_map[code] = max(0, int(_num(df.iloc[0].get(FLAVOR_MAP[code]["audit_col"], 0))))
+    except Exception:
+        pass
+    return res_map
+
+
 def sync_today_restock_entry(today_date, cart_name, staff_name, today_prev_closing_map, today_added_map):
     cart_loc = get_location_for_cart(cart_name)
+    returned_map = get_cart_returned_to_freezer_map_for_date(cart_name, today_date)
     if db_conn is not None:
         with db_conn.session as s:
             res = s.execute(
@@ -2907,7 +2936,8 @@ def sync_today_restock_entry(today_date, cart_name, staff_name, today_prev_closi
             for code in FLAVOR_CODES:
                 open_u = int(today_prev_closing_map[code])
                 add_u = int(today_added_map.get(code, 0))
-                close_u = open_u + add_u
+                ret_u = int(returned_map.get(code, 0))
+                close_u = max(0, open_u + add_u - ret_u)
                 
                 item_res = s.execute(
                     text("SELECT id FROM daily_cart_items WHERE daily_entry_id = :eid AND flavor_code = :code;"),
@@ -2918,10 +2948,10 @@ def sync_today_restock_entry(today_date, cart_name, staff_name, today_prev_closi
                     s.execute(
                         text("""
                         UPDATE daily_cart_items
-                        SET opening_units = :open, added_units = :add, closing_units = :close, sold_units = GREATEST(0, :open + :add - :close)
+                        SET opening_units = :open, added_units = :add, closing_units = :close, sold_units = GREATEST(0, :open + :add - :ret - :close)
                         WHERE daily_entry_id = :eid AND flavor_code = :code;
                         """),
-                        {"eid": today_id, "code": code, "open": open_u, "add": add_u, "close": close_u}
+                        {"eid": today_id, "code": code, "open": open_u, "add": add_u, "ret": ret_u, "close": close_u}
                     )
                 else:
                     s.execute(
@@ -3109,6 +3139,8 @@ def sync_today_opening_after_sales_update(today_date, cart_name, new_opening_map
     if db_conn is None:
         return
 
+    returned_map = get_cart_returned_to_freezer_map_for_date(cart_name, today_date)
+
     with db_conn.session as s:
         row = s.execute(
             text("SELECT id FROM daily_cart_entries WHERE entry_date = :dt AND cart_name = :cart;"),
@@ -3134,7 +3166,8 @@ def sync_today_opening_after_sales_update(today_date, cart_name, new_opening_map
             new_opening = int(new_opening_map.get(code, 0))
             existing_added = int(existing_added or 0)
             existing_sold = int(existing_sold or 0)
-            new_closing = max(0, new_opening + existing_added - existing_sold)
+            ret_u = int(returned_map.get(code, 0))
+            new_closing = max(0, new_opening + existing_added - ret_u - existing_sold)
 
             s.execute(
                 text("""
@@ -3279,13 +3312,17 @@ def add_today_extra_stock_entry(today_date, cart_name, extra_map, staff_name="")
 def remove_today_cart_stock_to_freezer(today_date, cart_name, return_map, staff_name=""):
     """
     Move unsold cart stock back to Freezer as of today_date:
-    - Deducts returned units from today's cart stock (opening_units first, then added_units, and closing_units).
-    - Logs the transfer in public.cart_to_freezer_logs so Freezer Analysis ('Frm Cart') adds it to Freezer stock.
+    - Preserves opening_units (matching previous closing) and added_units (sent from Freezer)
+      so opening-stock continuity checks and Freezer stock math remain exact, while deducting
+      the returned units from closing_units.
+    - Logs the transfer in public.cart_to_freezer_logs so Freezer Analysis ('Frm Cart') adds it
+      to Freezer stock and Sales Entry accounts for returned units.
     """
     if db_conn is None:
         return 0
 
     prev_closings, prev_staff = get_latest_cart_closing_state(cart_name, today_date)
+    existing_returned_map = get_cart_returned_to_freezer_map_for_date(cart_name, today_date)
     staff_to_use = str(staff_name or prev_staff or "").strip()
     actual_moved_map = {code: 0 for code in FLAVOR_CODES}
 
@@ -3299,6 +3336,11 @@ def remove_today_cart_stock_to_freezer(today_date, cart_name, return_map, staff_
             today_id = row[0]
             if not staff_to_use and row[1]:
                 staff_to_use = str(row[1]).strip()
+            elif staff_to_use and not (row[1] and str(row[1]).strip()):
+                s.execute(
+                    text("UPDATE daily_cart_entries SET staff_name = :st WHERE id = :id;"),
+                    {"st": staff_to_use, "id": today_id},
+                )
         else:
             ins = s.execute(
                 text("""
@@ -3330,44 +3372,39 @@ def remove_today_cart_stock_to_freezer(today_date, cart_name, return_map, staff_
                 cur_open = max(0, int(opening_units or 0))
                 cur_add = max(0, int(added_units or 0))
                 cur_sold = max(0, int(sold_units or 0))
+                prev_ret = int(existing_returned_map.get(code, 0))
                 cur_close = (
                     max(0, int(closing_units))
                     if closing_units is not None
-                    else max(0, cur_open + cur_add - cur_sold)
+                    else max(0, cur_open + cur_add - prev_ret - cur_sold)
                 )
                 actual_move = min(req_move, cur_close)
                 actual_moved_map[code] = actual_move
                 if actual_move <= 0:
                     continue
 
-                deduct_open = min(cur_open, actual_move)
-                deduct_add = max(0, actual_move - deduct_open)
-                new_open = max(0, cur_open - deduct_open)
-                new_add = max(0, cur_add - deduct_add)
                 new_close = max(0, cur_close - actual_move)
 
                 s.execute(
                     text("""
                         UPDATE daily_cart_items
-                        SET opening_units = :opening,
-                            added_units = :added,
-                            closing_units = :closing
+                        SET closing_units = :closing
                         WHERE id = :id;
                     """),
-                    {"opening": new_open, "added": new_add, "closing": new_close, "id": item_id},
+                    {"closing": new_close, "id": item_id},
                 )
             else:
                 cur_open = max(0, int(prev_closings.get(code, 0)))
                 actual_move = min(req_move, cur_open)
                 actual_moved_map[code] = actual_move
-                new_open = max(0, cur_open - actual_move)
+                new_close = max(0, cur_open - actual_move)
                 s.execute(
                     text("""
                         INSERT INTO daily_cart_items
                         (daily_entry_id, flavor_code, opening_units, added_units, sold_units, closing_units)
                         VALUES (:eid, :code, :opening, 0, 0, :closing);
                     """),
-                    {"eid": today_id, "code": code, "opening": new_open, "closing": new_open},
+                    {"eid": today_id, "code": code, "opening": cur_open, "closing": new_close},
                 )
 
         tot_moved = sum(actual_moved_map.values())
@@ -7089,6 +7126,11 @@ with _page_body_container:
                         f"<div class='header-box-sales'><span>🧾 Sales &amp; Closing Entry — {_entry_date_display(entry_date)}</span><span><b>{cart_name}</b></span></div>",
                         unsafe_allow_html=True,
                     )
+                    returned_to_fzr_map = get_cart_returned_to_freezer_map_for_date(cart_name, entry_date)
+                    tot_returned_to_fzr = sum(returned_to_fzr_map.values())
+                    if tot_returned_to_fzr > 0:
+                        ret_parts = [f"{FLAVOR_MAP[c]['name']}: {returned_to_fzr_map[c]}" for c in FLAVOR_CODES if returned_to_fzr_map[c] > 0]
+                        st.info(f"❄️ Moved back to Freezer on {_entry_date_display(entry_date)}: **{tot_returned_to_fzr} pcs** ({', '.join(ret_parts)}) — automatically deducted from Sold calculation.")
                     with st.container(border=True):
                         live_sold_map = get_live_cart_sold_map_for_single_cart(cart_name, entry_date)
                         sales_col_w = [1.85, 0.85, 0.95, 0.95, 0.85, 0.85, 1.05]
@@ -7143,7 +7185,7 @@ with _page_body_container:
                                         disabled=sales_opening_mismatch,
                                     )
                                 )
-                            cur_sold = cur_open + cur_add - cur_cls
+                            cur_sold = cur_open + cur_add - int(returned_to_fzr_map.get(code, 0)) - cur_cls
                             live_sold_u = int(live_sold_map.get(code, 0))
                             cur_amt = max(0, cur_sold) * float(f_info["mrp"])
                             added_map[code], closing_map[code], sold_map[code], amount_map[code] = cur_add, cur_cls, cur_sold, cur_amt
