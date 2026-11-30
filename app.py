@@ -8097,27 +8097,75 @@ with _page_body_container:
                             for c in FLAVOR_CODES
                         )
                         tot_fzr_sold = sum(fzr_sold_map.values())
-                        tot_fzr_value = float(sum(fzr_val_map.values()))
+                        calc_fzr_value = float(sum(fzr_val_map.values()))
 
                         ft1, ft2, ft3, ft4, ft5 = st.columns(fzr_col_w, gap="small", vertical_alignment="center")
                         ft1.markdown("<div class='entry-grid-total-row' style='text-align:left;'>TOTAL</div>", unsafe_allow_html=True)
                         ft2.markdown(f"<div class='entry-grid-total-row' style='text-align:center;'>{tot_fzr_stock}</div>", unsafe_allow_html=True)
                         ft3.markdown("<div class='entry-grid-total-row' style='text-align:center;'>—</div>", unsafe_allow_html=True)
                         ft4.markdown(f"<div class='entry-grid-total-row' style='text-align:center;color:#C43D17;'>{tot_fzr_sold}</div>", unsafe_allow_html=True)
-                        ft5.markdown(f"<div class='entry-grid-total-row' style='text-align:right;color:#047857;'>₹{tot_fzr_value:,.0f}</div>", unsafe_allow_html=True)
+                        ft5.markdown(f"<div class='entry-grid-total-row' style='text-align:right;color:#047857;'>₹{calc_fzr_value:,.0f}</div>", unsafe_allow_html=True)
 
+                        k_f_ovr = f"fzr_ovr_{freezer_asset_name}_{date_key_str}"
+                        k_f_man_tot = f"fzr_mantot_{freezer_asset_name}_{date_key_str}"
                         k_f_ph = f"fzr_ph_{freezer_asset_name}_{date_key_str}"
                         k_f_cs = f"fzr_cs_{freezer_asset_name}_{date_key_str}"
                         k_f_lk = f"fzr_lk_{freezer_asset_name}_{date_key_str}"
                         k_f_sig = f"fzr_sig_{freezer_asset_name}_{date_key_str}"
                         k_f_rsn = f"fzr_rsn_{freezer_asset_name}_{date_key_str}"
 
+                        if k_f_ovr not in st.session_state:
+                            if editing_row:
+                                _orig_calc_val = sum(
+                                    int(editing_row.get(FLAVOR_MAP[c]["audit_col"], 0)) * float(FLAVOR_MAP[c]["mrp"])
+                                    for c in FLAVOR_CODES
+                                )
+                                _orig_saved_val = float(editing_row.get("total_value") or 0.0)
+                                _orig_overridden = abs(_orig_saved_val - _orig_calc_val) > 0.01
+                                st.session_state[k_f_ovr] = _orig_overridden
+                                st.session_state[k_f_man_tot] = f"{_orig_saved_val:.2f}" if _orig_overridden else f"{calc_fzr_value:.2f}"
+                            else:
+                                st.session_state[k_f_ovr] = False
+                                st.session_state[k_f_man_tot] = f"{calc_fzr_value:.2f}"
                         if k_f_ph not in st.session_state:
                             st.session_state[k_f_ph] = f"{float(editing_row.get('phonepe') or 0.0):.2f}" if editing_row else "0.00"
                         if k_f_cs not in st.session_state:
                             st.session_state[k_f_cs] = f"{float(editing_row.get('cash') or 0.0):.2f}" if editing_row else "0.00"
                         if k_f_rsn not in st.session_state:
                             st.session_state[k_f_rsn] = str(editing_row.get("reason") or "") if editing_row else ""
+
+                        ov_c1, ov_c2, ov_c3 = st.columns([1.45, 1.05, 1.5], gap="small", vertical_alignment="bottom")
+                        with ov_c1:
+                            fzr_override_total = st.checkbox("Override Total Collection (Manual / Discount)", key=k_f_ovr)
+                        if not fzr_override_total:
+                            st.session_state[k_f_man_tot] = f"{calc_fzr_value:.2f}"
+                        with ov_c2:
+                            fzr_manual_total_raw = st.text_input(
+                                "Total Collection (₹)",
+                                key=k_f_man_tot,
+                                disabled=(not fzr_override_total),
+                            )
+                        tot_fzr_value = max(0.0, _num(fzr_manual_total_raw)) if fzr_override_total else calc_fzr_value
+                        _fzr_disc_diff = calc_fzr_value - tot_fzr_value
+                        with ov_c3:
+                            if fzr_override_total and _fzr_disc_diff > 0.009:
+                                st.markdown(
+                                    f"<div style='font-size:12px;font-weight:700;color:#B45309;padding-bottom:8px;'>"
+                                    f"MRP: ₹{calc_fzr_value:,.2f} • Discount: ₹{_fzr_disc_diff:,.2f}</div>",
+                                    unsafe_allow_html=True,
+                                )
+                            elif fzr_override_total and abs(_fzr_disc_diff) > 0.009:
+                                st.markdown(
+                                    f"<div style='font-size:12px;font-weight:700;color:#1B5E91;padding-bottom:8px;'>"
+                                    f"MRP: ₹{calc_fzr_value:,.2f} • Diff: +₹{abs(_fzr_disc_diff):,.2f}</div>",
+                                    unsafe_allow_html=True,
+                                )
+                            else:
+                                st.markdown(
+                                    f"<div style='font-size:12px;color:#6B5138;padding-bottom:8px;'>"
+                                    f"System calculated (MRP): ₹{calc_fzr_value:,.2f}</div>",
+                                    unsafe_allow_html=True,
+                                )
 
                         fc1, fc2, fc3, fc4 = st.columns([0.95, 0.95, 1.05, 1.55], gap="small")
                         with fc1:
@@ -8157,6 +8205,8 @@ with _page_body_container:
                             st.error("Please enter Sold Units greater than 0 for at least one flavour.")
                         elif fzr_sold_by == "Select Staff" or not str(fzr_sold_by).strip():
                             st.error("Please select the staff member in 'Sold By'.")
+                        elif fzr_override_total and not str(fzr_manual_total_raw or "").strip():
+                            st.error("Please enter the manual Total Collection amount or uncheck Override.")
                         elif fzr_leakage_val > 0.001 and not str(fzr_reason or "").strip():
                             st.error("Reason / Remarks is mandatory while Leakage is positive.")
                         else:
@@ -11865,6 +11915,54 @@ with _page_body_container:
             past_receipts = past_receipts_df.to_dict("records") if not past_receipts_df.empty else []
 
             if stock_mode in ("New entry", "Edit past entry"):
+                def _sr_compute_totals(editor_df, overall_disc_pct):
+                    tot_rec, tot_dam, base_gross, after_flv_cost = 0, 0, 0.0, 0.0
+                    flv_disc_entries = []
+                    for _, _r in editor_df.iterrows():
+                        _c = str(_r.get("Code") or "").strip()
+                        _rec = max(0, int(_r.get("Received") or 0))
+                        _dam = max(0, int(_r.get("Damaged") or 0))
+                        _cp = float(_r.get("Unit Cost Price (₹)") or 0.0)
+                        _mrp = float(FLAVOR_MAP.get(_c, {}).get("mrp", 0.0))
+                        _dt = str(_r.get("Disc Type") or "%").strip()
+                        _dv = max(0.0, float(_r.get("Flavour Disc") or 0.0))
+                        if _dt == "%":
+                            _eff_cp = max(0.0, _cp - (_mrp * min(100.0, _dv) / 100.0))
+                        else:
+                            _eff_cp = max(0.0, _cp - _dv)
+                        tot_rec += _rec
+                        tot_dam += _dam
+                        base_gross += _rec * _cp
+                        after_flv_cost += _rec * _eff_cp
+                        if _dv > 0 and _rec > 0:
+                            flv_disc_entries.append(f"{_c}:{_dv:g}%" if _dt == "%" else f"{_c}:₹{_dv:g}")
+                    flv_disc_total = max(0.0, base_gross - after_flv_cost)
+                    overall_disc_amt = after_flv_cost * (float(overall_disc_pct or 0.0) / 100.0)
+                    net_amt = max(0.0, after_flv_cost - overall_disc_amt)
+                    flv_tag = f"[FlavourDisc: {','.join(flv_disc_entries)}]" if flv_disc_entries else ""
+                    return tot_rec, tot_dam, base_gross, flv_disc_total, after_flv_cost, overall_disc_amt, net_amt, flv_tag
+
+                def _sr_parse_flavor_discounts(notes_text):
+                    parsed = {}
+                    m = re.search(r"\[FlavourDisc:\s*([^\]]+)\]", str(notes_text or ""))
+                    if not m:
+                        return parsed, str(notes_text or "")
+                    for tok in m.group(1).split(","):
+                        tok = tok.strip()
+                        if ":" not in tok:
+                            continue
+                        k, v = tok.split(":", 1)
+                        k, v = k.strip().upper(), v.strip()
+                        try:
+                            if v.endswith("%"):
+                                parsed[k] = ("%", float(v[:-1]))
+                            elif v.startswith("₹"):
+                                parsed[k] = ("₹", float(v[1:]))
+                        except Exception:
+                            pass
+                    cleaned = re.sub(r"\[FlavourDisc:[^\]]*\]\s*", "", str(notes_text or "")).strip()
+                    return parsed, cleaned
+
                 stock_loaded, loaded_id = None, None
                 if stock_mode == "Edit past entry":
                     if not past_receipts: st.info("No past delivery receipts found in database.")
@@ -11876,11 +11974,13 @@ with _page_body_container:
                 sk = f"_{loaded_id}" if loaded_id else "_new"
                 existing_rec_notes = str(stock_loaded.get("notes") or "") if stock_loaded else ""
                 default_rec_disc, clean_rec_notes = 2.0, existing_rec_notes
+                parsed_rec_flv_discs = {}
                 if stock_loaded:
                     disc_match = re.search(r"\[Discount:\s*([\d.]+)%[^\]]*\]", existing_rec_notes)
                     if disc_match:
                         try: default_rec_disc = float(re.search(r"([\d.]+)", disc_match.group(0)).group(1)); clean_rec_notes = re.sub(r"\[Discount:[^\]]*\]\s*", "", existing_rec_notes).strip()
                         except Exception: default_rec_disc = 2.0
+                    parsed_rec_flv_discs, clean_rec_notes = _sr_parse_flavor_discounts(clean_rec_notes)
 
                 pos_df = db_conn.query("SELECT id, order_date, location FROM purchase_orders WHERE order_status != 'Completed' AND (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(location, 'HOSUR'))) = :active_loc) ORDER BY order_date DESC;", params={"active_loc": get_active_location_filter()}, ttl="60s")
                 po_options = ["None (Ad-hoc delivery)"] + [f"PO #{r['id']} ({pd.to_datetime(r['order_date']).strftime('%d-%b')})" for _, r in pos_df.iterrows()]
@@ -11901,18 +12001,39 @@ with _page_body_container:
                 with c4: rec_discount_pct = st.number_input("Overall Discount (%)", min_value=0.0, max_value=100.0, value=default_rec_disc, step=0.5, format="%.2f", key=f"rec_disc{sk}")
 
                 items_map = {itm["code"]: itm for itm in stock_loaded["items"] if isinstance(itm, dict) and "code" in itm} if stock_loaded and stock_loaded.get("items") and isinstance(stock_loaded["items"], list) else {}
-                grid_rows = [{"Flavour": FLAVOR_MAP[code]["name"], "Code": code, "Unit Cost Price (₹)": float(FLAVOR_MAP[code]["cost_price"]), "Received": int(items_map[code]["rec"]) if (code in items_map and items_map[code].get("rec") is not None) else 0, "Damaged": int(items_map[code]["dam"]) if (code in items_map and items_map[code].get("dam") is not None) else 0} for code in FLAVOR_CODES]
+                grid_rows = []
+                for code in FLAVOR_CODES:
+                    _fdt, _fdv = parsed_rec_flv_discs.get(code, ("%", 0.0))
+                    grid_rows.append({
+                        "Flavour": FLAVOR_MAP[code]["name"],
+                        "Code": code,
+                        "Unit Cost Price (₹)": float(FLAVOR_MAP[code]["cost_price"]),
+                        "Received": int(items_map[code]["rec"]) if (code in items_map and items_map[code].get("rec") is not None) else 0,
+                        "Damaged": int(items_map[code]["dam"]) if (code in items_map and items_map[code].get("dam") is not None) else 0,
+                        "Disc Type": _fdt,
+                        "Flavour Disc": float(_fdv),
+                    })
 
-                pass
-                stock_edited = st.data_editor(pd.DataFrame(grid_rows), column_config={"Flavour": st.column_config.TextColumn(disabled=True), "Code": st.column_config.TextColumn(disabled=True), "Unit Cost Price (₹)": st.column_config.NumberColumn(format="₹%,.2f", disabled=True), "Received": st.column_config.NumberColumn(min_value=0, step=1, format="%d"), "Damaged": st.column_config.NumberColumn(min_value=0, step=1, format="%d")}, hide_index=True, use_container_width=True, row_height=28, key=f"db_stock_editor{sk}")
+                _sr_col_cfg = {
+                    "Flavour": st.column_config.TextColumn(disabled=True),
+                    "Code": st.column_config.TextColumn(disabled=True, width="small"),
+                    "Unit Cost Price (₹)": st.column_config.NumberColumn(format="₹%,.2f", disabled=True, width="small"),
+                    "Received": st.column_config.NumberColumn(min_value=0, step=1, format="%d", width="small"),
+                    "Damaged": st.column_config.NumberColumn(min_value=0, step=1, format="%d", width="small"),
+                    "Disc Type": st.column_config.SelectboxColumn("Disc Type", options=["%", "₹"], required=True, width="small"),
+                    "Flavour Disc": st.column_config.NumberColumn("Flavour Disc", min_value=0.0, step=0.5, format="%.2f", width="small"),
+                }
+                stock_edited = st.data_editor(pd.DataFrame(grid_rows), column_config=_sr_col_cfg, hide_index=True, use_container_width=True, row_height=28, key=f"db_stock_editor{sk}")
 
-                tot_received, tot_damaged = int(stock_edited["Received"].sum()), int(stock_edited["Damaged"].sum())
-                gross_cost_val = float(sum(stock_edited["Received"] * stock_edited["Unit Cost Price (₹)"]))
-                rec_discount_amount = gross_cost_val * (rec_discount_pct / 100.0)
-                net_cost_val = gross_cost_val - rec_discount_amount
+                tot_received, tot_damaged, gross_cost_val, rec_flv_disc_total, rec_after_flv_cost, rec_discount_amount, net_cost_val, rec_flv_disc_tag = _sr_compute_totals(stock_edited, rec_discount_pct)
 
-                s_col1, s_col2, s_col3, s_col4 = st.columns(4, gap="small")
-                s_col1.metric("Total Received", f"{tot_received} units"); s_col2.metric("Total Damaged", f"{tot_damaged} units"); s_col3.metric("Gross Cost", f"₹{gross_cost_val:,.2f}"); s_col4.metric(f"Net Cost ({rec_discount_pct:.1f}% off)", f"₹{net_cost_val:,.2f}")
+                s_col1, s_col2, s_col3, s_col4, s_col5, s_col6 = st.columns(6, gap="small")
+                s_col1.metric("Total Received", f"{tot_received}")
+                s_col2.metric("Total Damaged", f"{tot_damaged}")
+                s_col3.metric("Gross Cost", f"₹{gross_cost_val:,.2f}")
+                s_col4.metric("Flavour Disc", f"-₹{rec_flv_disc_total:,.2f}")
+                s_col5.metric(f"Overall ({rec_discount_pct:.1f}%)", f"-₹{rec_discount_amount:,.2f}")
+                s_col6.metric("Net Cost", f"₹{net_cost_val:,.2f}")
 
                 c5, c6, c7, c8 = st.columns(4, gap="small")
                 with c5: payment_amount = st.number_input("Payment amount (₹)", min_value=0.0, value=float(stock_loaded["payment_amount"]) if (stock_loaded and stock_loaded.get("payment_amount") is not None) else float(net_cost_val), step=10.0, key=f"db_rec_pay{sk}")
@@ -11946,8 +12067,9 @@ with _page_body_container:
                     else:
                         po_id = int(selected_po.split("#")[1].split(" ")[0]) if "PO #" in selected_po else None
                         try:
-                            combined_rec_notes = notes.strip()
-                            if rec_discount_pct > 0: combined_rec_notes = f"[Discount: {rec_discount_pct:.2f}% | Net: ₹{net_cost_val:,.2f}] {combined_rec_notes}".strip()
+                            combined_rec_notes = re.sub(r"\[Discount:[^\]]*\]\s*", "", re.sub(r"\[FlavourDisc:[^\]]*\]\s*", "", notes.strip())).strip()
+                            if rec_flv_disc_tag: combined_rec_notes = f"{rec_flv_disc_tag} {combined_rec_notes}".strip()
+                            if rec_discount_pct > 0 or rec_flv_disc_tag: combined_rec_notes = f"[Discount: {rec_discount_pct:.2f}% | Net: ₹{net_cost_val:,.2f}] {combined_rec_notes}".strip()
                             with db_conn.session as s:
                                 if loaded_id:
                                     s.execute(text("UPDATE stock_received SET received_date = :rd, location = :loc, purchase_order_id = :poid, payment_amount = :amt, payment_status = :stat, payment_date = :pdate, payment_details = :pdet, damaged_returned_on = :dret, notes = :notes WHERE id = :id;"), {"rd": received_date, "loc": location, "poid": po_id, "amt": payment_amount, "stat": payment_status, "pdate": payment_date, "pdet": payment_details, "dret": damaged_returned_on, "notes": combined_rec_notes, "id": loaded_id})
