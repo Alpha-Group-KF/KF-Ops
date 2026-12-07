@@ -7402,10 +7402,68 @@ with _page_body_container:
                     stg_sales_df = pd.DataFrame()
                     st.error(f"Could not load staging sales entries (ensure SQL migration is applied): {e}")
 
+                if st.session_state.get("_stg_sales_prev_status") != stg_sales_status:
+                    st.session_state["_stg_sales_prev_status"] = stg_sales_status
+                    st.session_state.pop("stg_sales_sel_date", None)
+
                 if stg_sales_df.empty:
                     st.info(f"No {stg_sales_status.lower() if stg_sales_status != 'All' else ''} staging sales entries found.")
                 else:
-                    for _, srow in stg_sales_df.iterrows():
+                    stg_sales_render_df = stg_sales_df
+                    if stg_sales_status in ("Final", "All"):
+                        stg_sales_df = stg_sales_df.copy()
+                        stg_sales_df["_date_key"] = pd.to_datetime(stg_sales_df["entry_date"]).dt.date.astype(str)
+                        date_groups = (
+                            stg_sales_df.groupby("_date_key", sort=False)
+                            .agg(
+                                total_cnt=("id", "count"),
+                                pending_cnt=("status", lambda s: int((s != "Final").sum())),
+                            )
+                            .reset_index()
+                            .sort_values("_date_key", ascending=False)
+                        )
+                        avail_dates = date_groups["_date_key"].tolist()
+                        sel_sales_date = st.session_state.get("stg_sales_sel_date")
+                        if sel_sales_date not in avail_dates:
+                            sel_sales_date = None
+                            st.session_state.pop("stg_sales_sel_date", None)
+
+                        st.markdown(
+                            "<div style='font-size:12.5px;font-weight:800;color:#475569;margin:4px 0 6px 0;'>📅 Select a date to view entries:</div>",
+                            unsafe_allow_html=True,
+                        )
+                        d_rows = list(date_groups.to_dict("records"))
+                        for chunk_start in range(0, len(d_rows), 5):
+                            chunk = d_rows[chunk_start:chunk_start + 5]
+                            d_cols = st.columns(5, gap="small")
+                            for col_idx, d_info in enumerate(chunk):
+                                d_key = d_info["_date_key"]
+                                d_obj = pd.to_datetime(d_key).date()
+                                d_cnt = int(d_info["total_cnt"])
+                                d_pend = int(d_info["pending_cnt"])
+                                pend_sfx = f" • {d_pend}P" if (stg_sales_status == "All" and d_pend > 0) else ""
+                                btn_lbl = f"📅 {d_obj.strftime('%d-%b-%Y')} ({d_cnt}{pend_sfx})"
+                                is_sel = (sel_sales_date == d_key)
+                                with d_cols[col_idx]:
+                                    if st.button(
+                                        btn_lbl,
+                                        key=f"stg_sales_date_btn_{stg_sales_status}_{d_key}",
+                                        type="primary" if is_sel else "secondary",
+                                        use_container_width=True,
+                                    ):
+                                        if is_sel:
+                                            st.session_state.pop("stg_sales_sel_date", None)
+                                        else:
+                                            st.session_state["stg_sales_sel_date"] = d_key
+                                        st.rerun()
+
+                        if sel_sales_date:
+                            stg_sales_render_df = stg_sales_df[stg_sales_df["_date_key"] == sel_sales_date]
+                        else:
+                            stg_sales_render_df = stg_sales_df.iloc[0:0]
+                            st.info("Select a date button above to view entries for that date.")
+
+                    for _, srow in stg_sales_render_df.iterrows():
                         sid = int(srow["id"])
                         s_date = pd.to_datetime(srow["entry_date"]).date()
                         s_cart = str(srow["cart_name"])
@@ -7748,10 +7806,68 @@ with _page_body_container:
                     stg_restock_df = pd.DataFrame()
                     st.error(f"Could not load staging restock entries (ensure SQL migration is applied): {e}")
 
+                if st.session_state.get("_stg_restock_prev_status") != stg_restock_status:
+                    st.session_state["_stg_restock_prev_status"] = stg_restock_status
+                    st.session_state.pop("stg_restock_sel_date", None)
+
                 if stg_restock_df.empty:
                     st.info(f"No {stg_restock_status.lower() if stg_restock_status != 'All' else ''} staging restock entries found.")
                 else:
-                    for _, rrow in stg_restock_df.iterrows():
+                    stg_restock_render_df = stg_restock_df
+                    if stg_restock_status in ("Final", "All"):
+                        stg_restock_df = stg_restock_df.copy()
+                        stg_restock_df["_date_key"] = pd.to_datetime(stg_restock_df["entry_date"]).dt.date.astype(str)
+                        r_date_groups = (
+                            stg_restock_df.groupby("_date_key", sort=False)
+                            .agg(
+                                total_cnt=("id", "count"),
+                                pending_cnt=("status", lambda s: int((s != "Final").sum())),
+                            )
+                            .reset_index()
+                            .sort_values("_date_key", ascending=False)
+                        )
+                        r_avail_dates = r_date_groups["_date_key"].tolist()
+                        sel_restock_date = st.session_state.get("stg_restock_sel_date")
+                        if sel_restock_date not in r_avail_dates:
+                            sel_restock_date = None
+                            st.session_state.pop("stg_restock_sel_date", None)
+
+                        st.markdown(
+                            "<div style='font-size:12.5px;font-weight:800;color:#475569;margin:4px 0 6px 0;'>📅 Select a date to view entries:</div>",
+                            unsafe_allow_html=True,
+                        )
+                        rd_rows = list(r_date_groups.to_dict("records"))
+                        for chunk_start in range(0, len(rd_rows), 5):
+                            chunk = rd_rows[chunk_start:chunk_start + 5]
+                            rd_cols = st.columns(5, gap="small")
+                            for col_idx, d_info in enumerate(chunk):
+                                d_key = d_info["_date_key"]
+                                d_obj = pd.to_datetime(d_key).date()
+                                d_cnt = int(d_info["total_cnt"])
+                                d_pend = int(d_info["pending_cnt"])
+                                pend_sfx = f" • {d_pend}P" if (stg_restock_status == "All" and d_pend > 0) else ""
+                                btn_lbl = f"📅 {d_obj.strftime('%d-%b-%Y')} ({d_cnt}{pend_sfx})"
+                                is_sel = (sel_restock_date == d_key)
+                                with rd_cols[col_idx]:
+                                    if st.button(
+                                        btn_lbl,
+                                        key=f"stg_restock_date_btn_{stg_restock_status}_{d_key}",
+                                        type="primary" if is_sel else "secondary",
+                                        use_container_width=True,
+                                    ):
+                                        if is_sel:
+                                            st.session_state.pop("stg_restock_sel_date", None)
+                                        else:
+                                            st.session_state["stg_restock_sel_date"] = d_key
+                                        st.rerun()
+
+                        if sel_restock_date:
+                            stg_restock_render_df = stg_restock_df[stg_restock_df["_date_key"] == sel_restock_date]
+                        else:
+                            stg_restock_render_df = stg_restock_df.iloc[0:0]
+                            st.info("Select a date button above to view entries for that date.")
+
+                    for _, rrow in stg_restock_render_df.iterrows():
                         rid = int(rrow["id"])
                         r_date = pd.to_datetime(rrow["entry_date"]).date()
                         r_cart = str(rrow["cart_name"])
@@ -14039,16 +14155,90 @@ with _page_body_container:
                         with ed_c1: e_edit_desc = st.text_input("Description", value=_clean_str(loaded_exp.get("description"), ""), key=f"ee_desc_{loaded_exp_id}")
                         with ed_c2: e_edit_remarks = st.text_input("Remarks", value=_clean_str(loaded_exp.get("remarks"), ""), key=f"ee_rem_{loaded_exp_id}")
 
+                        linked_payments_df = db_conn.query(
+                            "SELECT id, payment_date, amount_paid, payment_mode, ref_no, paid_to, paid_by, notes FROM expense_payments WHERE expense_id = :eid ORDER BY payment_date DESC, id DESC;",
+                            params={"eid": loaded_exp_id},
+                            ttl="0s",
+                        ) if db_conn is not None else pd.DataFrame()
+
+                        edit_linked_payments = False
+                        edited_payment_updates = []
+                        if not linked_payments_df.empty:
+                            lp_cnt = len(linked_payments_df)
+                            lp_label = (
+                                "Also edit linked payment entry (1 payment found)"
+                                if lp_cnt == 1
+                                else f"Also edit linked payment entries ({lp_cnt} payments found)"
+                            )
+                            edit_linked_payments = st.checkbox(
+                                lp_label,
+                                value=False,
+                                key=f"ee_edit_linked_pay_{loaded_exp_id}",
+                            )
+                            if edit_linked_payments:
+                                for _, lp_row in linked_payments_df.iterrows():
+                                    lp_id = int(lp_row["id"])
+                                    lp_date_val = pd.to_datetime(lp_row["payment_date"]).date() if pd.notna(lp_row.get("payment_date")) else e_edit_date
+                                    lp_amt_val = float(lp_row.get("amount_paid") or 0.0)
+                                    lp_mode_val = _clean_str(lp_row.get("payment_mode"), PAYMENT_MODES[0])
+                                    lp_modes = list(PAYMENT_MODES)
+                                    if lp_mode_val and lp_mode_val not in lp_modes:
+                                        lp_modes.append(lp_mode_val)
+                                    lp_paid_by = _clean_str(lp_row.get("paid_by"), "")
+
+                                    with st.container(border=True):
+                                        st.markdown(
+                                            f"<div style='font-size:13px;font-weight:800;color:#1E2252;margin-bottom:4px;'>💳 Linked Payment #{lp_id}"
+                                            + (f" <span style='font-weight:600;color:#64748B;font-size:11.5px;'>(Paid By: {escape(lp_paid_by)})</span>" if lp_paid_by else "")
+                                            + "</div>",
+                                            unsafe_allow_html=True,
+                                        )
+                                        lpc1, lpc2, lpc3 = st.columns(3, gap="small")
+                                        with lpc1:
+                                            lp_ed_date = st.date_input("Payment Date", value=lp_date_val, key=f"ee_lp_date_{loaded_exp_id}_{lp_id}", format="DD-MM-YYYY")
+                                        with lpc2:
+                                            lp_ed_amt = st.number_input("Amount Paid (₹)", min_value=0.0, value=lp_amt_val, step=10.0, format="%.2f", key=f"ee_lp_amt_{loaded_exp_id}_{lp_id}")
+                                        with lpc3:
+                                            lp_ed_mode = st.selectbox("Payment Mode", lp_modes, index=lp_modes.index(lp_mode_val) if lp_mode_val in lp_modes else 0, key=f"ee_lp_mode_{loaded_exp_id}_{lp_id}")
+
+                                        lpc4, lpc5, lpc6 = st.columns(3, gap="small")
+                                        with lpc4:
+                                            lp_ed_ref = st.text_input("Transaction / UTR Ref No.", value=_clean_str(lp_row.get("ref_no"), ""), key=f"ee_lp_ref_{loaded_exp_id}_{lp_id}")
+                                        with lpc5:
+                                            lp_ed_to = st.text_input("Paid To", value=_clean_str(lp_row.get("paid_to"), ""), key=f"ee_lp_to_{loaded_exp_id}_{lp_id}")
+                                        with lpc6:
+                                            lp_ed_notes = st.text_input("Payment Notes", value=_clean_str(lp_row.get("notes"), ""), key=f"ee_lp_notes_{loaded_exp_id}_{lp_id}")
+
+                                        edited_payment_updates.append({
+                                            "id": lp_id,
+                                            "pdate": lp_ed_date,
+                                            "pamt": float(lp_ed_amt),
+                                            "pmode": lp_ed_mode,
+                                            "pref": lp_ed_ref.strip(),
+                                            "pto": lp_ed_to.strip(),
+                                            "notes": lp_ed_notes.strip(),
+                                        })
+
+                        upd_btn_label = "💾 Update Expense & Payment" if (edit_linked_payments and edited_payment_updates) else "💾 Update Expense"
                         btn_c1, btn_c2 = st.columns([3.5, 1.2], gap="small")
                         with btn_c1:
-                            if st.button("💾 Update Expense", type="primary", use_container_width=False, key=f"btn_upd_exp_{loaded_exp_id}"):
+                            if st.button(upd_btn_label, type="primary", use_container_width=False, key=f"btn_upd_exp_{loaded_exp_id}"):
                                 if e_edit_amount <= 0: st.error("Amount must be greater than 0.")
+                                elif edit_linked_payments and any(p["pamt"] <= 0 for p in edited_payment_updates):
+                                    st.error("Linked payment amount must be greater than 0.")
                                 else:
                                     try:
                                         p_po_id = int(e_edit_po.split("#")[1].split(" ")[0]) if "PO #" in e_edit_po else None
                                         sel_staff = None if e_edit_staff == "Select Staff" else e_edit_staff
                                         with db_conn.session as s:
                                             s.execute(text("UPDATE expenses SET expense_date = :ed, month = :month, expense_type = :et, category = :cat, sub_category = :subcat, description = :desc, total_amount = :amt, attributed_to = :attr, vendor_name = :vendor, staff_name = :staff, purchase_order_id = :poid, status = :stat, remarks = :rem, updated_at = NOW() WHERE id = :id;"), {"ed": e_edit_date, "month": e_edit_month, "et": e_edit_type, "cat": e_edit_cat, "subcat": e_edit_subcat.strip(), "desc": e_edit_desc.strip(), "amt": float(e_edit_amount), "attr": e_edit_attr, "vendor": e_edit_vendor.strip(), "staff": sel_staff, "poid": p_po_id, "stat": e_edit_stat, "rem": e_edit_remarks.strip(), "id": loaded_exp_id})
+
+                                            if edit_linked_payments and edited_payment_updates:
+                                                for lp_upd in edited_payment_updates:
+                                                    s.execute(
+                                                        text("UPDATE expense_payments SET payment_date = :pdate, amount_paid = :pamt, payment_mode = :pmode, ref_no = :pref, paid_to = :pto, notes = :notes WHERE id = :id;"),
+                                                        lp_upd,
+                                                    )
 
                                             if e_edit_subcat.strip().lower() == "salary":
                                                 payout_res = s.execute(
@@ -14076,7 +14266,10 @@ with _page_body_container:
                                             s.commit()
                                         st.session_state.pop("_editing_expense_id", None)
                                         st.cache_data.clear()
-                                        show_success_modal(f"Expense #{loaded_exp_id} updated successfully!")
+                                        if edit_linked_payments and edited_payment_updates:
+                                            show_success_modal(f"Expense #{loaded_exp_id} and {len(edited_payment_updates)} linked payment(s) updated successfully!")
+                                        else:
+                                            show_success_modal(f"Expense #{loaded_exp_id} updated successfully!")
                                     except Exception as e: st.error(f"Could not update expense: {e}")
                         with btn_c2:
                             if st.button("❌ Delete Expense", type="secondary", use_container_width=True, key=f"btn_del_exp_{loaded_exp_id}"):
