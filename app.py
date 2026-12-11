@@ -5992,22 +5992,58 @@ def check_login():
                 entry_user = str(st.secrets.get("entry_username", "entry")).strip().lower()
                 entry_pass = str(st.secrets.get("entry_password", "")).strip()
                 if admin_pass and hmac.compare_digest(user_clean, admin_user) and hmac.compare_digest(pass_clean, admin_pass):
-                    st.session_state["authenticated"] = True; st.session_state["user_role"] = "admin"; st.session_state["assigned_location"] = "ALL"; st.rerun()
+                    st.session_state["authenticated"] = True
+                    st.session_state["user_role"] = "admin"
+                    st.session_state["is_super_admin"] = True
+                    st.session_state["assigned_location"] = "ALL"
+                    st.session_state["logged_in_username"] = admin_user
+                    st.rerun()
                 elif entry_pass and hmac.compare_digest(user_clean, entry_user) and hmac.compare_digest(pass_clean, entry_pass):
-                    st.session_state["authenticated"] = True; st.session_state["user_role"] = "entry"; st.session_state["assigned_location"] = str(st.secrets.get("entry_location", "HOSUR")).strip().upper(); st.session_state["current_location"] = st.session_state["assigned_location"]; st.rerun()
+                    st.session_state["authenticated"] = True
+                    st.session_state["user_role"] = "entry"
+                    st.session_state["is_super_admin"] = False
+                    st.session_state["assigned_location"] = str(st.secrets.get("entry_location", "HOSUR")).strip().upper()
+                    st.session_state["current_location"] = st.session_state["assigned_location"]
+                    st.session_state["logged_in_username"] = entry_user
+                    st.rerun()
                 elif db_conn is not None:
+                    _logged_in = False
                     try:
                         auth_df = db_conn.query("SELECT is_valid, assigned_location FROM public.verify_app_login(:r, :p, NULL);", params={"r": user_clean, "p": pass_clean}, ttl="0s")
                         if not auth_df.empty and bool(auth_df.iloc[0]["is_valid"]):
                             assigned_loc = str(auth_df.iloc[0]["assigned_location"] or "HOSUR").strip().upper()
+                            is_admin_role = (user_clean == "admin")
                             st.session_state["authenticated"] = True
-                            st.session_state["user_role"] = "admin" if user_clean == "admin" else "entry"
+                            st.session_state["user_role"] = "admin" if is_admin_role else "entry"
+                            st.session_state["is_super_admin"] = bool(is_admin_role and assigned_loc == "ALL")
                             st.session_state["assigned_location"] = assigned_loc
-                            st.session_state["current_location"] = "All Locations (Aggregated)" if (user_clean == "admin" and assigned_loc == "ALL") else assigned_loc
+                            st.session_state["logged_in_username"] = user_clean
+                            st.session_state["current_location"] = "All Locations (Aggregated)" if (is_admin_role and assigned_loc == "ALL") else assigned_loc
+                            _logged_in = True
                             st.rerun()
-                        else:
-                            st.error("Incorrect username or password — try again.")
                     except Exception:
+                        pass
+                    if not _logged_in:
+                        try:
+                            loc_admin_df = db_conn.query(
+                                "SELECT is_valid, assigned_location, matched_username FROM public.verify_location_admin_login(:u, :p);",
+                                params={"u": user_clean, "p": pass_clean},
+                                ttl="0s"
+                            )
+                            if not loc_admin_df.empty and bool(loc_admin_df.iloc[0]["is_valid"]):
+                                assigned_loc = str(loc_admin_df.iloc[0]["assigned_location"] or "HOSUR").strip().upper()
+                                matched_u = str(loc_admin_df.iloc[0].get("matched_username") or user_clean).strip()
+                                st.session_state["authenticated"] = True
+                                st.session_state["user_role"] = "admin"
+                                st.session_state["is_super_admin"] = False
+                                st.session_state["assigned_location"] = assigned_loc
+                                st.session_state["logged_in_username"] = matched_u
+                                st.session_state["current_location"] = assigned_loc
+                                _logged_in = True
+                                st.rerun()
+                        except Exception:
+                            pass
+                    if not _logged_in:
                         st.error("Incorrect username or password — try again.")
                 else: st.error("Incorrect username or password — try again.")
     return False
@@ -6018,6 +6054,10 @@ if not check_login(): st.stop()
 # NAVIGATION & ROLE CONFIG — DEPOSITO WHITE HEADER BAR WITH TOP-LEFT SQUARE LOGO
 # ----------------------------------------------------------------------
 user_role = st.session_state.get("user_role", "admin")
+assigned_loc_session = str(st.session_state.get("assigned_location", "ALL") or "ALL").strip().upper()
+is_super_admin = (user_role == "admin") and bool(st.session_state.get("is_super_admin", assigned_loc_session == "ALL")) and (assigned_loc_session == "ALL")
+is_location_admin = (user_role == "admin") and (not is_super_admin)
+logged_in_username = str(st.session_state.get("logged_in_username", "") or "").strip()
 _top_left_logo_html = get_top_left_square_logo_html(36)
 
 if user_role == "entry":
@@ -6042,21 +6082,29 @@ if user_role == "entry":
             if st.button("🚪 Log out", type="secondary", use_container_width=True, key="entry_top_logout_btn"):
                 st.session_state["authenticated"] = False
                 st.session_state["user_role"] = None
+                st.session_state["is_super_admin"] = False
+                st.session_state["assigned_location"] = None
+                st.session_state["logged_in_username"] = None
                 st.rerun()
 else:
     if "_pending_page_nav" in st.session_state:
         st.session_state["page_nav"] = st.session_state.pop("_pending_page_nav")
     if "_pending_loc_change" in st.session_state:
         _new_loc = st.session_state.pop("_pending_loc_change")
-        st.session_state["current_location"] = _new_loc
-        st.session_state.pop("entry_cart_shared", None)
+        if is_super_admin:
+            st.session_state["current_location"] = _new_loc
+            st.session_state.pop("entry_cart_shared", None)
 
     configured_locs = load_configured_locations_list(include_inactive=False)
-    loc_options = ["All Locations (Aggregated)"] + configured_locs
-    default_loc = st.session_state.get("current_location", "HOSUR")
-    if default_loc not in loc_options:
-        default_loc = "HOSUR" if "HOSUR" in loc_options else loc_options[0]
-    st.session_state["current_location"] = default_loc
+    if is_location_admin:
+        loc_options = [assigned_loc_session]
+        st.session_state["current_location"] = assigned_loc_session
+    else:
+        loc_options = ["All Locations (Aggregated)"] + configured_locs
+        default_loc = st.session_state.get("current_location", "HOSUR")
+        if default_loc not in loc_options:
+            default_loc = "HOSUR" if "HOSUR" in loc_options else loc_options[0]
+        st.session_state["current_location"] = default_loc
 
     nav_options = [
         "Home",
@@ -6093,6 +6141,7 @@ else:
             vertical_alignment="center",
         )
         with cmd_c0:
+            _loc_admin_tag = f'<span class="kulfi-top-pill">👤 {escape(logged_in_username)} (Location Admin)</span>' if (is_location_admin and logged_in_username) else ""
             st.markdown(
                 f'<div class="kulfi-cmd-left kulfi-top-cmd-bar-scope">'
                 f'{_top_left_logo_html}'
@@ -6100,6 +6149,7 @@ else:
                 f'<div class="kulfi-cmd-title-row"><span class="kulfi-cmd-title">Kulfi Ops — {escape(page_header_title)}</span></div>'
                 f'<div class="kulfi-cmd-sub">'
                 f'<span class="kulfi-top-pill">📍 {escape(loc_badge)}</span>'
+                f'{_loc_admin_tag}'
                 f'<span>{date.today().strftime("%d %b %Y")}</span>'
                 f'</div>'
                 f'</div></div>',
@@ -6126,31 +6176,37 @@ else:
                 st.session_state["daily_entry_mode"] = "sales"
                 st.rerun()
         with cmd_c4:
-            _loc_pop_nonce = int(st.session_state.get("_loc_pop_nonce", 0))
-            def _render_loc_popover_items(nonce_val):
-                for _lidx, _loc_opt in enumerate(loc_options):
-                    _is_cur_loc = (st.session_state.get("current_location") == _loc_opt)
-                    if st.button(
-                        f"📍 {_loc_opt}",
-                        key=f"top_pop_loc_{nonce_val}_{_lidx}",
-                        type="primary" if _is_cur_loc else "secondary",
-                        use_container_width=True,
-                    ):
-                        st.session_state["_loc_pop_nonce"] = nonce_val + 1
-                        st.session_state["_pending_loc_change"] = _loc_opt
-                        st.rerun()
-
-            if _loc_pop_nonce % 2 == 0:
-                with st.container():
-                    with st.popover(f"📍 {loc_badge}", use_container_width=True):
-                        _render_loc_popover_items(_loc_pop_nonce)
+            if is_location_admin:
+                st.button(f"🔒 📍 {loc_badge}", disabled=True, use_container_width=True, key="top_cmd_locked_loc_btn")
             else:
-                with st.popover(f"📍 {loc_badge} ", use_container_width=True):
-                    _render_loc_popover_items(_loc_pop_nonce)
+                _loc_pop_nonce = int(st.session_state.get("_loc_pop_nonce", 0))
+                def _render_loc_popover_items(nonce_val):
+                    for _lidx, _loc_opt in enumerate(loc_options):
+                        _is_cur_loc = (st.session_state.get("current_location") == _loc_opt)
+                        if st.button(
+                            f"📍 {_loc_opt}",
+                            key=f"top_pop_loc_{nonce_val}_{_lidx}",
+                            type="primary" if _is_cur_loc else "secondary",
+                            use_container_width=True,
+                        ):
+                            st.session_state["_loc_pop_nonce"] = nonce_val + 1
+                            st.session_state["_pending_loc_change"] = _loc_opt
+                            st.rerun()
+
+                if _loc_pop_nonce % 2 == 0:
+                    with st.container():
+                        with st.popover(f"📍 {loc_badge}", use_container_width=True):
+                            _render_loc_popover_items(_loc_pop_nonce)
+                else:
+                    with st.popover(f"📍 {loc_badge} ", use_container_width=True):
+                        _render_loc_popover_items(_loc_pop_nonce)
         with cmd_c5:
             if st.button("🚪 Log out", type="secondary", use_container_width=True, key="top_cmd_logout_btn"):
                 st.session_state["authenticated"] = False
                 st.session_state["user_role"] = None
+                st.session_state["is_super_admin"] = False
+                st.session_state["assigned_location"] = None
+                st.session_state["logged_in_username"] = None
                 st.rerun()
 
 # ======================================================================
@@ -6687,132 +6743,142 @@ with _page_body_container:
                         st.rerun()
 
     if page == "Locations & Logins" and user_role == "admin":
-        st.subheader("🌐 Locations, Carts / Freezers & Logins Setup")
-        pass
+        if is_location_admin:
+            st.subheader(f"🌐 Carts / Freezers & Staff Logins — {CITY}")
+        else:
+            st.subheader("🌐 Locations, Carts / Freezers & Logins Setup")
 
         if db_conn is None:
             st.error("Database connection is unavailable.")
             st.stop()
 
-        cfg_tab1, cfg_tab2, cfg_tab3 = st.tabs([
-            "🏙️ Cities / Locations",
-            "🛒 Carts & Freezers",
-            "🔐 Logins & Passwords"
-        ])
+        if is_super_admin:
+            cfg_tab1, cfg_tab2, cfg_tab3 = st.tabs([
+                "🏙️ Cities / Locations",
+                "🛒 Carts & Freezers",
+                "🔐 Logins & Passwords"
+            ])
+        else:
+            cfg_tab1 = None
+            cfg_tab2, cfg_tab3 = st.tabs([
+                f"🛒 Carts & Freezers ({CITY})",
+                f"🔐 Ops & Cart Staff Logins ({CITY})"
+            ])
 
         # ------------------------------------------------------------------
-        # TAB 1: CITIES / LOCATIONS
+        # TAB 1: CITIES / LOCATIONS (Overall Admin Only)
         # ------------------------------------------------------------------
-        with cfg_tab1:
-            c_left, c_right = st.columns([1.15, 1.35], gap="large")
-            with c_left:
-                st.markdown("#### ➕ Add New City / Location")
-                with st.form("add_operating_location_form"):
-                    new_loc_code = st.text_input("Location Code (Uppercase) *", placeholder="e.g. BENGALURU")
-                    new_loc_name = st.text_input("Display Name *", placeholder="e.g. Bengaluru")
-                    new_loc_prefix = st.text_input("Cart Name Prefix (Optional)", placeholder="e.g. BLR (defaults to Location Code)")
-                    auto_seed_assets = st.checkbox("Auto-create 3 Carts + Freezer for this city", value=True)
-                    submit_new_loc = st.form_submit_button("💾 Save City / Location", type="primary", use_container_width=True)
+        if cfg_tab1 is not None:
+            with cfg_tab1:
+                c_left, c_right = st.columns([1.15, 1.35], gap="large")
+                with c_left:
+                    st.markdown("#### ➕ Add New City / Location")
+                    with st.form("add_operating_location_form"):
+                        new_loc_code = st.text_input("Location Code (Uppercase) *", placeholder="e.g. BENGALURU")
+                        new_loc_name = st.text_input("Display Name *", placeholder="e.g. Bengaluru")
+                        new_loc_prefix = st.text_input("Cart Name Prefix (Optional)", placeholder="e.g. BLR (defaults to Location Code)")
+                        auto_seed_assets = st.checkbox("Auto-create 3 Carts + Freezer for this city", value=True)
+                        submit_new_loc = st.form_submit_button("💾 Save City / Location", type="primary", use_container_width=True)
 
-                if submit_new_loc:
-                    code_clean = re.sub(r"[^A-Z0-9_ -]", "", str(new_loc_code or "").strip().upper())
-                    name_clean = str(new_loc_name or "").strip() or code_clean.title()
-                    prefix_clean = str(new_loc_prefix or "").strip().upper() or code_clean
-                    if not code_clean:
-                        st.error("Please enter a valid Location Code.")
-                    else:
-                        try:
-                            with db_conn.session as s:
-                                s.execute(
-                                    text("""
-                                        INSERT INTO public.operating_locations (location_code, display_name, is_active)
-                                        VALUES (:code, :name, true)
-                                        ON CONFLICT (location_code) DO UPDATE
-                                        SET display_name = EXCLUDED.display_name, is_active = true;
-                                    """),
-                                    {"code": code_clean, "name": name_clean}
-                                )
-                                if auto_seed_assets:
-                                    for idx in (1, 2, 3):
-                                        c_name = f"{prefix_clean} CART 0{idx}"
+                    if submit_new_loc:
+                        code_clean = re.sub(r"[^A-Z0-9_ -]", "", str(new_loc_code or "").strip().upper())
+                        name_clean = str(new_loc_name or "").strip() or code_clean.title()
+                        prefix_clean = str(new_loc_prefix or "").strip().upper() or code_clean
+                        if not code_clean:
+                            st.error("Please enter a valid Location Code.")
+                        else:
+                            try:
+                                with db_conn.session as s:
+                                    s.execute(
+                                        text("""
+                                            INSERT INTO public.operating_locations (location_code, display_name, is_active)
+                                            VALUES (:code, :name, true)
+                                            ON CONFLICT (location_code) DO UPDATE
+                                            SET display_name = EXCLUDED.display_name, is_active = true;
+                                        """),
+                                        {"code": code_clean, "name": name_clean}
+                                    )
+                                    if auto_seed_assets:
+                                        for idx in (1, 2, 3):
+                                            c_name = f"{prefix_clean} CART 0{idx}"
+                                            s.execute(
+                                                text("""
+                                                    INSERT INTO public.location_assets (location_code, asset_name, asset_type, is_active, sort_order)
+                                                    VALUES (:loc, :aname, 'CART', true, :ord)
+                                                    ON CONFLICT (asset_name) DO NOTHING;
+                                                """),
+                                                {"loc": code_clean, "aname": c_name, "ord": idx}
+                                            )
+                                        f_name = "Freezer" if code_clean == "HOSUR" else f"{prefix_clean} FREEZER"
                                         s.execute(
                                             text("""
                                                 INSERT INTO public.location_assets (location_code, asset_name, asset_type, is_active, sort_order)
-                                                VALUES (:loc, :aname, 'CART', true, :ord)
+                                                VALUES (:loc, :aname, 'FREEZER', true, 99)
                                                 ON CONFLICT (asset_name) DO NOTHING;
                                             """),
-                                            {"loc": code_clean, "aname": c_name, "ord": idx}
+                                            {"loc": code_clean, "aname": f_name}
                                         )
-                                    f_name = "Freezer" if code_clean == "HOSUR" else f"{prefix_clean} FREEZER"
-                                    s.execute(
-                                        text("""
-                                            INSERT INTO public.location_assets (location_code, asset_name, asset_type, is_active, sort_order)
-                                            VALUES (:loc, :aname, 'FREEZER', true, 99)
-                                            ON CONFLICT (asset_name) DO NOTHING;
-                                        """),
-                                        {"loc": code_clean, "aname": f_name}
-                                    )
-                                s.commit()
-                            st.cache_data.clear()
-                            show_success_modal(f"Location '{code_clean}' saved successfully!")
-                        except Exception as e:
-                            st.error(f"Could not save location: {e}")
+                                    s.commit()
+                                st.cache_data.clear()
+                                show_success_modal(f"Location '{code_clean}' saved successfully!")
+                            except Exception as e:
+                                st.error(f"Could not save location: {e}")
 
-            with c_right:
-                st.markdown("#### 📋 Configured Cities / Locations")
-                try:
-                    locs_df = db_conn.query(
-                        """
-                        SELECT l.location_code, l.display_name, l.is_active,
-                               COUNT(a.id) FILTER (WHERE a.asset_type = 'CART' AND a.is_active = true) AS active_carts,
-                               COUNT(a.id) FILTER (WHERE a.asset_type = 'FREEZER' AND a.is_active = true) AS active_freezers
-                        FROM public.operating_locations l
-                        LEFT JOIN public.location_assets a ON a.location_code = l.location_code
-                        GROUP BY l.location_code, l.display_name, l.is_active
-                        ORDER BY l.location_code ASC;
-                        """,
-                        ttl="60s"
-                    )
-                except Exception as e:
-                    locs_df = pd.DataFrame()
-                    st.error(f"Could not query operating_locations: {e}")
+                with c_right:
+                    st.markdown("#### 📋 Configured Cities / Locations")
+                    try:
+                        locs_df = db_conn.query(
+                            """
+                            SELECT l.location_code, l.display_name, l.is_active,
+                                   COUNT(a.id) FILTER (WHERE a.asset_type = 'CART' AND a.is_active = true) AS active_carts,
+                                   COUNT(a.id) FILTER (WHERE a.asset_type = 'FREEZER' AND a.is_active = true) AS active_freezers
+                            FROM public.operating_locations l
+                            LEFT JOIN public.location_assets a ON a.location_code = l.location_code
+                            GROUP BY l.location_code, l.display_name, l.is_active
+                            ORDER BY l.location_code ASC;
+                            """,
+                            ttl="60s"
+                        )
+                    except Exception as e:
+                        locs_df = pd.DataFrame()
+                        st.error(f"Could not query operating_locations: {e}")
 
-                if locs_df.empty:
-                    st.info("No locations found. Run the SQL migration script first.")
-                else:
-                    for _, lrow in locs_df.iterrows():
-                        lcode = str(lrow["location_code"])
-                        is_act = bool(lrow["is_active"])
-                        with st.container(border=True):
-                            lc1, lc2, lc3 = st.columns([2.2, 1.3, 1.1])
-                            with lc1:
-                                st.markdown(f"**{lcode}** — {lrow['display_name']}")
-                                st.caption(f"Active Carts: {int(lrow['active_carts'] or 0)} | Freezers: {int(lrow['active_freezers'] or 0)}")
-                            with lc2:
-                                st.markdown("🟢 **Active**" if is_act else "⚪ **Inactive**")
-                            with lc3:
-                                btn_label = "Deactivate" if is_act else "Activate"
-                                if st.button(btn_label, key=f"toggle_loc_{lcode}", use_container_width=True):
-                                    with db_conn.session as s:
-                                        s.execute(
-                                            text("UPDATE public.operating_locations SET is_active = :st WHERE location_code = :c;"),
-                                            {"st": not is_act, "c": lcode}
-                                        )
-                                        s.commit()
-                                    st.cache_data.clear()
-                                    st.rerun()
+                    if locs_df.empty:
+                        st.info("No locations found. Run the SQL migration script first.")
+                    else:
+                        for _, lrow in locs_df.iterrows():
+                            lcode = str(lrow["location_code"])
+                            is_act = bool(lrow["is_active"])
+                            with st.container(border=True):
+                                lc1, lc2, lc3 = st.columns([2.2, 1.3, 1.1])
+                                with lc1:
+                                    st.markdown(f"**{lcode}** — {lrow['display_name']}")
+                                    st.caption(f"Active Carts: {int(lrow['active_carts'] or 0)} | Freezers: {int(lrow['active_freezers'] or 0)}")
+                                with lc2:
+                                    st.markdown("🟢 **Active**" if is_act else "⚪ **Inactive**")
+                                with lc3:
+                                    btn_label = "Deactivate" if is_act else "Activate"
+                                    if st.button(btn_label, key=f"toggle_loc_{lcode}", use_container_width=True):
+                                        with db_conn.session as s:
+                                            s.execute(
+                                                text("UPDATE public.operating_locations SET is_active = :st WHERE location_code = :c;"),
+                                                {"st": not is_act, "c": lcode}
+                                            )
+                                            s.commit()
+                                        st.cache_data.clear()
+                                        st.rerun()
 
         # ------------------------------------------------------------------
         # TAB 2: CARTS & FREEZERS
         # ------------------------------------------------------------------
         with cfg_tab2:
-            all_locs_for_assets = load_configured_locations_list(include_inactive=True)
+            all_locs_for_assets = [CITY] if is_location_admin else load_configured_locations_list(include_inactive=True)
             a_left, a_right = st.columns([1.15, 1.45], gap="large")
 
             with a_left:
                 st.markdown("#### ➕ Add Cart or Freezer")
                 with st.form("add_location_asset_form"):
-                    asset_loc = st.selectbox("Location / City *", all_locs_for_assets)
+                    asset_loc = st.selectbox("Location / City *", all_locs_for_assets, disabled=is_location_admin)
                     asset_type = st.selectbox("Type *", ["CART", "FREEZER"])
                     asset_name = st.text_input("Cart / Freezer Name *", placeholder="e.g. BLR CART 01 or BLR FREEZER")
                     asset_order = st.number_input("Display Sort Order", min_value=1, max_value=999, value=10, step=1)
@@ -6820,6 +6886,7 @@ with _page_body_container:
 
                 if submit_asset:
                     aname_clean = str(asset_name or "").strip()
+                    target_asset_loc = CITY if is_location_admin else asset_loc
                     if not aname_clean:
                         st.error("Cart / Freezer Name is required.")
                     else:
@@ -6835,17 +6902,20 @@ with _page_body_container:
                                             sort_order = EXCLUDED.sort_order,
                                             is_active = true;
                                     """),
-                                    {"loc": asset_loc, "name": aname_clean, "atype": asset_type, "ord": int(asset_order)}
+                                    {"loc": target_asset_loc, "name": aname_clean, "atype": asset_type, "ord": int(asset_order)}
                                 )
                                 s.commit()
                             st.cache_data.clear()
-                            show_success_modal(f"{asset_type} '{aname_clean}' saved under {asset_loc}!")
+                            show_success_modal(f"{asset_type} '{aname_clean}' saved under {target_asset_loc}!")
                         except Exception as e:
                             st.error(f"Could not save cart/freezer: {e}")
 
             with a_right:
                 st.markdown("#### 📋 Configured Carts & Freezers")
-                filter_asset_loc = st.selectbox("Filter by Location", ["All"] + all_locs_for_assets, key="filter_asset_loc_sel")
+                if is_location_admin:
+                    filter_asset_loc = CITY
+                else:
+                    filter_asset_loc = st.selectbox("Filter by Location", ["All"] + all_locs_for_assets, key="filter_asset_loc_sel")
                 try:
                     if filter_asset_loc == "All":
                         assets_df = db_conn.query(
@@ -6891,32 +6961,39 @@ with _page_body_container:
         # TAB 3: LOGINS & PASSWORDS
         # ------------------------------------------------------------------
         with cfg_tab3:
-            all_locs_for_login = load_configured_locations_list(include_inactive=True)
+            all_locs_for_login = [CITY] if is_location_admin else load_configured_locations_list(include_inactive=True)
             l_left, l_right = st.columns([1.15, 1.45], gap="large")
 
             with l_left:
                 st.markdown("#### 🔐 Create / Reset Role Password")
                 with st.form("upsert_login_credential_form"):
-                    cred_role = st.selectbox("Role *", ["ops_coordinator", "cart_staff", "admin"])
-                    loc_choices = ["ALL"] + all_locs_for_login if cred_role == "admin" else all_locs_for_login + ["ALL"]
-                    cred_loc = st.selectbox("Assigned Location *", loc_choices)
+                    role_choices = ["ops_coordinator", "cart_staff"] if is_location_admin else ["ops_coordinator", "cart_staff", "admin"]
+                    cred_role = st.selectbox("Role *", role_choices)
+                    if is_location_admin:
+                        loc_choices = [CITY]
+                    else:
+                        loc_choices = ["ALL"] + all_locs_for_login if cred_role == "admin" else all_locs_for_login + ["ALL"]
+                    cred_loc = st.selectbox("Assigned Location *", loc_choices, disabled=is_location_admin)
                     cred_pass = st.text_input("New Password / Passcode *", type="password", placeholder="Enter new password")
                     cred_active = st.checkbox("Login is Active", value=True)
                     submit_cred = st.form_submit_button("💾 Set / Update Password", type="primary", use_container_width=True)
 
                 if submit_cred:
+                    target_cred_loc = CITY if is_location_admin else cred_loc
                     if not cred_pass or len(cred_pass.strip()) < 3:
                         st.error("Password must be at least 3 characters.")
+                    elif is_location_admin and cred_role not in ("ops_coordinator", "cart_staff"):
+                        st.error("Location Admins can only manage ops_coordinator and cart_staff passwords.")
                     else:
                         try:
                             with db_conn.session as s:
                                 s.execute(
                                     text("SELECT public.upsert_app_login_credential(:r, :l, :p, :a);"),
-                                    {"r": cred_role, "l": cred_loc, "p": cred_pass.strip(), "a": bool(cred_active)}
+                                    {"r": cred_role, "l": target_cred_loc, "p": cred_pass.strip(), "a": bool(cred_active)}
                                 )
                                 s.commit()
                             st.cache_data.clear()
-                            show_success_modal(f"Password updated for role '{cred_role}' at location '{cred_loc}'!")
+                            show_success_modal(f"Password updated for role '{cred_role}' at location '{target_cred_loc}'!")
                         except Exception as e:
                             st.error(f"Could not update credential: {e}")
 
@@ -6927,6 +7004,12 @@ with _page_body_container:
                 except Exception as e:
                     creds_df = pd.DataFrame()
                     st.error(f"Could not load credentials list: {e}")
+
+                if not creds_df.empty and is_location_admin:
+                    creds_df = creds_df[
+                        (creds_df["location"].astype(str).str.strip().str.upper() == CITY)
+                        & (creds_df["login_role"].astype(str).str.strip().str.lower().isin(["ops_coordinator", "cart_staff"]))
+                    ].copy()
 
                 if creds_df.empty:
                     st.info("No login credentials found.")
@@ -6941,6 +7024,80 @@ with _page_body_container:
                         hide_index=True,
                         use_container_width=True
                     )
+
+            # Overall Admin only: Location Admin Accounts (Custom Username)
+            if is_super_admin:
+                st.markdown("<div style='height:18px;'></div>", unsafe_allow_html=True)
+                la_left, la_right = st.columns([1.15, 1.45], gap="large")
+                with la_left:
+                    st.markdown("#### 👤 Create / Update Location Admin Login")
+                    st.caption("Full admin access locked strictly to one assigned city (custom username).")
+                    with st.form("upsert_location_admin_form"):
+                        la_username = st.text_input("Custom Username *", placeholder="e.g. ramesh or hosur_mgr")
+                        la_loc = st.selectbox("Assigned Location *", all_locs_for_login, key="la_loc_sel")
+                        la_pass = st.text_input("Password *", type="password", placeholder="Min 3 chars (leave blank to keep existing when updating)")
+                        la_active = st.checkbox("Location Admin is Active", value=True)
+                        submit_la = st.form_submit_button("💾 Save Location Admin", type="primary", use_container_width=True)
+
+                    if submit_la:
+                        u_clean = str(la_username or "").strip().lower()
+                        p_clean = str(la_pass or "").strip()
+                        if not u_clean:
+                            st.error("Please enter a custom username.")
+                        elif u_clean in ("admin", "entry", "ops_coordinator", "cart_staff"):
+                            st.error(f"Username '{u_clean}' is reserved. Choose a custom username.")
+                        elif p_clean and len(p_clean) < 3:
+                            st.error("Password must be at least 3 characters.")
+                        else:
+                            try:
+                                with db_conn.session as s:
+                                    s.execute(
+                                        text("SELECT public.upsert_location_admin_user(:u, :l, :p, :a);"),
+                                        {"u": u_clean, "l": la_loc, "p": (p_clean if p_clean else None), "a": bool(la_active)}
+                                    )
+                                    s.commit()
+                                st.cache_data.clear()
+                                show_success_modal(f"Location Admin '{u_clean}' saved for {la_loc}!")
+                            except Exception as e:
+                                st.error(f"Could not save Location Admin: {e}")
+
+                with la_right:
+                    st.markdown("#### 📋 Configured Location Admins")
+                    try:
+                        la_df = db_conn.query("SELECT * FROM public.list_location_admin_users();", ttl="60s")
+                    except Exception as e:
+                        la_df = pd.DataFrame()
+                        st.info("Run location_admin_migration.sql in Supabase first to enable Location Admin accounts.")
+
+                    if la_df.empty:
+                        st.info("No Location Admin accounts configured yet.")
+                    else:
+                        for _, larow in la_df.iterrows():
+                            la_id = int(larow["id"])
+                            la_u = str(larow["username"])
+                            la_l = str(larow["location_code"])
+                            la_act = bool(larow["is_active"])
+                            la_upd = pd.to_datetime(larow["updated_at"]).strftime("%d-%b-%Y %I:%M %p") if pd.notna(larow.get("updated_at")) else ""
+                            with st.container(border=True):
+                                lac1, lac2, lac3 = st.columns([2.3, 1.0, 1.1])
+                                with lac1:
+                                    st.markdown(f"👤 **{la_u}** — 📍 **{la_l}**")
+                                    st.caption(f"Updated: {la_upd}")
+                                with lac2:
+                                    st.markdown("🟢 Active" if la_act else "⚪ Disabled")
+                                with lac3:
+                                    if st.button("Disable" if la_act else "Enable", key=f"toggle_la_{la_id}", use_container_width=True):
+                                        try:
+                                            with db_conn.session as s:
+                                                s.execute(
+                                                    text("SELECT public.upsert_location_admin_user(:u, :l, NULL, :a);"),
+                                                    {"u": la_u, "l": la_l, "a": not la_act}
+                                                )
+                                                s.commit()
+                                            st.cache_data.clear()
+                                            st.rerun()
+                                        except Exception as e:
+                                            st.error(f"Could not update status: {e}")
 
     elif page == "Daily Entry":
         st.markdown('<span class="kulfi-entry-80-scope"></span>', unsafe_allow_html=True)
@@ -7402,68 +7559,10 @@ with _page_body_container:
                     stg_sales_df = pd.DataFrame()
                     st.error(f"Could not load staging sales entries (ensure SQL migration is applied): {e}")
 
-                if st.session_state.get("_stg_sales_prev_status") != stg_sales_status:
-                    st.session_state["_stg_sales_prev_status"] = stg_sales_status
-                    st.session_state.pop("stg_sales_sel_date", None)
-
                 if stg_sales_df.empty:
                     st.info(f"No {stg_sales_status.lower() if stg_sales_status != 'All' else ''} staging sales entries found.")
                 else:
-                    stg_sales_render_df = stg_sales_df
-                    if stg_sales_status in ("Final", "All"):
-                        stg_sales_df = stg_sales_df.copy()
-                        stg_sales_df["_date_key"] = pd.to_datetime(stg_sales_df["entry_date"]).dt.date.astype(str)
-                        date_groups = (
-                            stg_sales_df.groupby("_date_key", sort=False)
-                            .agg(
-                                total_cnt=("id", "count"),
-                                pending_cnt=("status", lambda s: int((s != "Final").sum())),
-                            )
-                            .reset_index()
-                            .sort_values("_date_key", ascending=False)
-                        )
-                        avail_dates = date_groups["_date_key"].tolist()
-                        sel_sales_date = st.session_state.get("stg_sales_sel_date")
-                        if sel_sales_date not in avail_dates:
-                            sel_sales_date = None
-                            st.session_state.pop("stg_sales_sel_date", None)
-
-                        st.markdown(
-                            "<div style='font-size:12.5px;font-weight:800;color:#475569;margin:4px 0 6px 0;'>📅 Select a date to view entries:</div>",
-                            unsafe_allow_html=True,
-                        )
-                        d_rows = list(date_groups.to_dict("records"))
-                        for chunk_start in range(0, len(d_rows), 5):
-                            chunk = d_rows[chunk_start:chunk_start + 5]
-                            d_cols = st.columns(5, gap="small")
-                            for col_idx, d_info in enumerate(chunk):
-                                d_key = d_info["_date_key"]
-                                d_obj = pd.to_datetime(d_key).date()
-                                d_cnt = int(d_info["total_cnt"])
-                                d_pend = int(d_info["pending_cnt"])
-                                pend_sfx = f" • {d_pend}P" if (stg_sales_status == "All" and d_pend > 0) else ""
-                                btn_lbl = f"📅 {d_obj.strftime('%d-%b-%Y')} ({d_cnt}{pend_sfx})"
-                                is_sel = (sel_sales_date == d_key)
-                                with d_cols[col_idx]:
-                                    if st.button(
-                                        btn_lbl,
-                                        key=f"stg_sales_date_btn_{stg_sales_status}_{d_key}",
-                                        type="primary" if is_sel else "secondary",
-                                        use_container_width=True,
-                                    ):
-                                        if is_sel:
-                                            st.session_state.pop("stg_sales_sel_date", None)
-                                        else:
-                                            st.session_state["stg_sales_sel_date"] = d_key
-                                        st.rerun()
-
-                        if sel_sales_date:
-                            stg_sales_render_df = stg_sales_df[stg_sales_df["_date_key"] == sel_sales_date]
-                        else:
-                            stg_sales_render_df = stg_sales_df.iloc[0:0]
-                            st.info("Select a date button above to view entries for that date.")
-
-                    for _, srow in stg_sales_render_df.iterrows():
+                    for _, srow in stg_sales_df.iterrows():
                         sid = int(srow["id"])
                         s_date = pd.to_datetime(srow["entry_date"]).date()
                         s_cart = str(srow["cart_name"])
@@ -7806,68 +7905,10 @@ with _page_body_container:
                     stg_restock_df = pd.DataFrame()
                     st.error(f"Could not load staging restock entries (ensure SQL migration is applied): {e}")
 
-                if st.session_state.get("_stg_restock_prev_status") != stg_restock_status:
-                    st.session_state["_stg_restock_prev_status"] = stg_restock_status
-                    st.session_state.pop("stg_restock_sel_date", None)
-
                 if stg_restock_df.empty:
                     st.info(f"No {stg_restock_status.lower() if stg_restock_status != 'All' else ''} staging restock entries found.")
                 else:
-                    stg_restock_render_df = stg_restock_df
-                    if stg_restock_status in ("Final", "All"):
-                        stg_restock_df = stg_restock_df.copy()
-                        stg_restock_df["_date_key"] = pd.to_datetime(stg_restock_df["entry_date"]).dt.date.astype(str)
-                        r_date_groups = (
-                            stg_restock_df.groupby("_date_key", sort=False)
-                            .agg(
-                                total_cnt=("id", "count"),
-                                pending_cnt=("status", lambda s: int((s != "Final").sum())),
-                            )
-                            .reset_index()
-                            .sort_values("_date_key", ascending=False)
-                        )
-                        r_avail_dates = r_date_groups["_date_key"].tolist()
-                        sel_restock_date = st.session_state.get("stg_restock_sel_date")
-                        if sel_restock_date not in r_avail_dates:
-                            sel_restock_date = None
-                            st.session_state.pop("stg_restock_sel_date", None)
-
-                        st.markdown(
-                            "<div style='font-size:12.5px;font-weight:800;color:#475569;margin:4px 0 6px 0;'>📅 Select a date to view entries:</div>",
-                            unsafe_allow_html=True,
-                        )
-                        rd_rows = list(r_date_groups.to_dict("records"))
-                        for chunk_start in range(0, len(rd_rows), 5):
-                            chunk = rd_rows[chunk_start:chunk_start + 5]
-                            rd_cols = st.columns(5, gap="small")
-                            for col_idx, d_info in enumerate(chunk):
-                                d_key = d_info["_date_key"]
-                                d_obj = pd.to_datetime(d_key).date()
-                                d_cnt = int(d_info["total_cnt"])
-                                d_pend = int(d_info["pending_cnt"])
-                                pend_sfx = f" • {d_pend}P" if (stg_restock_status == "All" and d_pend > 0) else ""
-                                btn_lbl = f"📅 {d_obj.strftime('%d-%b-%Y')} ({d_cnt}{pend_sfx})"
-                                is_sel = (sel_restock_date == d_key)
-                                with rd_cols[col_idx]:
-                                    if st.button(
-                                        btn_lbl,
-                                        key=f"stg_restock_date_btn_{stg_restock_status}_{d_key}",
-                                        type="primary" if is_sel else "secondary",
-                                        use_container_width=True,
-                                    ):
-                                        if is_sel:
-                                            st.session_state.pop("stg_restock_sel_date", None)
-                                        else:
-                                            st.session_state["stg_restock_sel_date"] = d_key
-                                        st.rerun()
-
-                        if sel_restock_date:
-                            stg_restock_render_df = stg_restock_df[stg_restock_df["_date_key"] == sel_restock_date]
-                        else:
-                            stg_restock_render_df = stg_restock_df.iloc[0:0]
-                            st.info("Select a date button above to view entries for that date.")
-
-                    for _, rrow in stg_restock_render_df.iterrows():
+                    for _, rrow in stg_restock_df.iterrows():
                         rid = int(rrow["id"])
                         r_date = pd.to_datetime(rrow["entry_date"]).date()
                         r_cart = str(rrow["cart_name"])
@@ -11845,7 +11886,7 @@ with _page_body_container:
             c1, c2, c3, c4, c5 = st.columns([1.0, 1.0, 0.95, 1.0, 0.9], gap="small")
             with c1: order_date = st.date_input("Order Date", value=date.today(), key="new_po_order_date", format="DD-MM-YYYY")
             with c2: expected_date = st.date_input("Expected Delivery Date", value=date.today() + timedelta(days=2), key="new_po_exp_date", format="DD-MM-YYYY")
-            with c3: location = st.text_input("Delivery Location", value=CITY, key="new_po_loc")
+            with c3: location = st.text_input("Delivery Location", value=CITY, key="new_po_loc", disabled=is_location_admin)
             with c4: order_status = st.selectbox("Order Status", PO_STATUSES, index=PO_STATUSES.index("Placed"), key="new_po_status")
             with c5: discount_pct = st.number_input("Overall Discount (%)", min_value=0.0, max_value=100.0, value=0.0, step=0.5, format="%.2f", key="new_po_discount")
 
@@ -11949,7 +11990,7 @@ with _page_body_container:
                 c1, c2, c3 = st.columns(3)
                 with c1: e_order_date = st.date_input("Order Date", value=pd.to_datetime(loaded_po["order_date"]).date() if loaded_po.get("order_date") else date.today(), key=f"edit_po_od_{loaded_po_id}", format="DD-MM-YYYY")
                 with c2: e_expected_date = st.date_input("Expected Delivery Date", value=pd.to_datetime(loaded_po["expected_date"]).date() if loaded_po.get("expected_date") else date.today() + timedelta(days=2), key=f"edit_po_ed_{loaded_po_id}", format="DD-MM-YYYY")
-                with c3: e_location = st.text_input("Delivery Location", value=str(loaded_po.get("location", CITY)), key=f"edit_po_loc_{loaded_po_id}")
+                with c3: e_location = st.text_input("Delivery Location", value=CITY if is_location_admin else str(loaded_po.get("location", CITY)), key=f"edit_po_loc_{loaded_po_id}", disabled=is_location_admin)
 
                 c4, c5 = st.columns(2)
                 with c4: e_status = st.selectbox("Order Status", PO_STATUSES, index=PO_STATUSES.index(loaded_po.get("order_status", "Placed")) if loaded_po.get("order_status", "Placed") in PO_STATUSES else 0, key=f"edit_po_stat_{loaded_po_id}")
@@ -12112,7 +12153,7 @@ with _page_body_container:
 
                 c1, c2, c3, c4 = st.columns(4)
                 with c1: received_date = st.date_input("Received date", value=pd.to_datetime(stock_loaded["received_date"]).date() if (stock_loaded and stock_loaded.get("received_date")) else date.today(), key=f"rec_date{sk}", format="DD-MM-YYYY")
-                with c2: location = st.text_input("Location", value=str(stock_loaded["location"]) if (stock_loaded and stock_loaded.get("location")) else CITY, key=f"rec_loc{sk}")
+                with c2: location = st.text_input("Location", value=CITY if is_location_admin else (str(stock_loaded["location"]) if (stock_loaded and stock_loaded.get("location")) else CITY), key=f"rec_loc{sk}", disabled=is_location_admin)
                 with c3: selected_po = st.selectbox("Link to Purchase Order (Optional)", po_options, index=default_po_idx, key=f"rec_po{sk}")
                 with c4: rec_discount_pct = st.number_input("Overall Discount (%)", min_value=0.0, max_value=100.0, value=default_rec_disc, step=0.5, format="%.2f", key=f"rec_disc{sk}")
 
@@ -12581,6 +12622,7 @@ with _page_body_container:
                     movement_start = target_date + timedelta(days=1)
                     received_start = target_date
 
+                    _audit_loc = get_active_location_filter()
                     added_after_df = db_conn.query(
                         """
                         SELECT i.flavor_code, COALESCE(SUM(i.added_units), 0) AS total_added
@@ -12588,9 +12630,10 @@ with _page_body_container:
                         JOIN daily_cart_entries e ON i.daily_entry_id = e.id
                         WHERE e.entry_date >= :start_dt
                           AND e.entry_date <= CURRENT_DATE
+                          AND (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(e.city, 'HOSUR'))) = :active_loc)
                         GROUP BY i.flavor_code;
                         """,
-                        params={"start_dt": movement_start},
+                        params={"start_dt": movement_start, "active_loc": _audit_loc},
                         ttl="60s"
                     )
                     added_after = (
@@ -12605,9 +12648,10 @@ with _page_body_container:
                         JOIN stock_received r ON ri.received_id = r.id
                         WHERE r.received_date >= :start_dt
                           AND r.received_date <= CURRENT_DATE
+                          AND (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(r.location, 'HOSUR'))) = :active_loc)
                         GROUP BY ri.flavor_code;
                         """,
-                        params={"start_dt": received_start},
+                        params={"start_dt": received_start, "active_loc": _audit_loc},
                         ttl="60s"
                     )
                     received_after = (
@@ -12629,9 +12673,10 @@ with _page_body_container:
                             COALESCE(SUM(ra_units), 0) AS ra_units
                         FROM stock_removed
                         WHERE removal_date >= :start_dt
-                          AND removal_date <= CURRENT_DATE;
+                          AND removal_date <= CURRENT_DATE
+                          AND (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(location, 'HOSUR'))) = :active_loc);
                         """,
-                        params={"start_dt": movement_start},
+                        params={"start_dt": movement_start, "active_loc": _audit_loc},
                         ttl="60s"
                     )
                     removed_after = (
@@ -12680,7 +12725,7 @@ with _page_body_container:
                         key="audit_time_entry",
                     )
                 with aud_c3:
-                    audit_location = st.text_input("Freezer / Location", value=CITY, key="audit_loc_entry")
+                    audit_location = st.text_input("Freezer / Location", value=CITY, key="audit_loc_entry", disabled=is_location_admin)
                 with aud_c4:
                     audited_by = st.text_input("Audited by", value="Admin", key="audit_by_entry")
 
@@ -13630,7 +13675,7 @@ with _page_body_container:
             pass
             c1, c2, c3, c4, c5 = st.columns([0.95, 0.85, 0.95, 0.85, 1.5], gap="small")
             with c1: removal_date = st.date_input("Removal Date", value=date.today(), key="new_rem_date", format="DD-MM-YYYY")
-            with c2: location = st.text_input("Location", value=CITY, key="new_rem_loc")
+            with c2: location = st.text_input("Location", value=CITY, key="new_rem_loc", disabled=is_location_admin)
             with c3: removed_by = st.text_input("Removed By", placeholder="e.g. Staff / Cart Boy", key="new_rem_rby")
             with c4: verified_by = st.text_input("Verified By", value="Admin", key="new_rem_vby")
             with c5: reason_for_removal = st.text_input("Reason for Removal *", key="new_rem_reason", placeholder="e.g. Broken packaging, expired batch...")
@@ -13717,7 +13762,7 @@ with _page_body_container:
 
                 c1, c2, c3, c4 = st.columns(4)
                 with c1: e_rem_date = st.date_input("Removal Date", value=pd.to_datetime(loaded_rem["removal_date"]).date() if loaded_rem.get("removal_date") else date.today(), key=f"edit_rem_date_{loaded_rem_id}", format="DD-MM-YYYY")
-                with c2: e_rem_loc = st.text_input("Location", value=str(loaded_rem.get("location", CITY)), key=f"edit_rem_loc_{loaded_rem_id}")
+                with c2: e_rem_loc = st.text_input("Location", value=CITY if is_location_admin else str(loaded_rem.get("location", CITY)), key=f"edit_rem_loc_{loaded_rem_id}", disabled=is_location_admin)
                 with c3: e_rem_rby = st.text_input("Removed By", value=str(loaded_rem.get("removed_by") or ""), key=f"edit_rem_rby_{loaded_rem_id}")
                 with c4: e_rem_vby = st.text_input("Verified By", value=str(loaded_rem.get("verified_by", "Admin")), key=f"edit_rem_vby_{loaded_rem_id}")
 
@@ -13843,7 +13888,7 @@ with _page_body_container:
             return f"<span class='status-pill {cls}' title='{escape(s)}'>{escape(label)}</span>"
 
         def _populate_expense_clone_state(src_exp):
-            pos_df_cl = db_conn.query("SELECT id, order_date, location FROM purchase_orders ORDER BY order_date DESC;", ttl="60s") if db_conn else pd.DataFrame()
+            pos_df_cl = db_conn.query("SELECT id, order_date, location FROM purchase_orders WHERE (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(location, 'HOSUR'))) = :active_loc) ORDER BY order_date DESC;", params={"active_loc": get_active_location_filter()}, ttl="60s") if db_conn else pd.DataFrame()
             po_opts_cl = ["None"] + [f"PO #{r['id']} ({pd.to_datetime(r['order_date']).strftime('%d-%b')})" for _, r in pos_df_cl.iterrows()] if not pos_df_cl.empty else ["None"]
             staff_opts_cl = load_active_staff_list()
             st.session_state["add_e_type"] = src_exp["expense_type"] if src_exp.get("expense_type") in EXPENSE_TYPES else EXPENSE_TYPES[0]
@@ -13918,7 +13963,7 @@ with _page_body_container:
                     _populate_expense_from_ops_spend(st.session_state.pop("_pending_ops_spend_to_load"))
 
                 pass
-                pos_df = db_conn.query("SELECT id, order_date, location FROM purchase_orders ORDER BY order_date DESC;", ttl="60s") if db_conn else pd.DataFrame()
+                pos_df = db_conn.query("SELECT id, order_date, location FROM purchase_orders WHERE (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(location, 'HOSUR'))) = :active_loc) ORDER BY order_date DESC;", params={"active_loc": get_active_location_filter()}, ttl="60s") if db_conn else pd.DataFrame()
                 po_opts = ["None"] + [f"PO #{r['id']} ({pd.to_datetime(r['order_date']).strftime('%d-%b')})" for _, r in pos_df.iterrows()] if not pos_df.empty else ["None"]
                 staff_opts = load_active_staff_list()
 
@@ -14056,7 +14101,7 @@ with _page_body_container:
                             computed_status = "Paid" if (has_direct_pay and p_amt >= e_amount) else ("Partially Paid" if (has_direct_pay and p_amt > 0) else e_stat)
                             p_receipt_data = prepare_payment_receipt(p_receipt) if (has_direct_pay and p_amt > 0) else prepare_payment_receipt(None)
                             with db_conn.session as s:
-                                res = s.execute(text("INSERT INTO expenses (expense_date, month, expense_type, category, sub_category, description, total_amount, attributed_to, vendor_name, staff_name, purchase_order_id, status, recorded_by, remarks) VALUES (:ed, :month, :et, :cat, :subcat, :desc, :amt, :attr, :vendor, :staff, :poid, :stat, :recby, :rem) RETURNING id;"), {"ed": e_date, "month": e_month, "et": e_type, "cat": e_cat, "subcat": e_subcat.strip(), "desc": e_desc.strip(), "amt": float(e_amount), "attr": e_attr, "vendor": e_vendor.strip(), "staff": sel_staff, "poid": p_po_id, "stat": computed_status, "recby": "Admin", "rem": e_remarks.strip()})
+                                res = s.execute(text("INSERT INTO expenses (expense_date, month, location, expense_type, category, sub_category, description, total_amount, attributed_to, vendor_name, staff_name, purchase_order_id, status, recorded_by, remarks) VALUES (:ed, :month, :loc, :et, :cat, :subcat, :desc, :amt, :attr, :vendor, :staff, :poid, :stat, :recby, :rem) RETURNING id;"), {"ed": e_date, "month": e_month, "loc": CITY, "et": e_type, "cat": e_cat, "subcat": e_subcat.strip(), "desc": e_desc.strip(), "amt": float(e_amount), "attr": e_attr, "vendor": e_vendor.strip(), "staff": sel_staff, "poid": p_po_id, "stat": computed_status, "recby": "Admin", "rem": e_remarks.strip()})
                                 new_exp_id = res.scalar()
                                 new_payment_id = None
                                 if has_direct_pay and p_amt > 0:
@@ -14122,7 +14167,7 @@ with _page_body_container:
                         with top_b2:
                             st.markdown(f"#### ✏️ Editing Expense #{loaded_exp_id}")
 
-                        pos_df = db_conn.query("SELECT id, order_date, location FROM purchase_orders ORDER BY order_date DESC;", ttl="60s") if db_conn else pd.DataFrame()
+                        pos_df = db_conn.query("SELECT id, order_date, location FROM purchase_orders WHERE (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(location, 'HOSUR'))) = :active_loc) ORDER BY order_date DESC;", params={"active_loc": get_active_location_filter()}, ttl="60s") if db_conn else pd.DataFrame()
                         po_opts = ["None"] + [f"PO #{r['id']} ({pd.to_datetime(r['order_date']).strftime('%d-%b')})" for _, r in pos_df.iterrows()] if not pos_df.empty else ["None"]
                         default_po_idx = next((i for i, o in enumerate(po_opts) if o.startswith(f"PO #{int(loaded_exp['purchase_order_id'])} ")), 0) if loaded_exp.get("purchase_order_id") and pd.notna(loaded_exp["purchase_order_id"]) else 0
                         staff_opts = load_active_staff_list()
@@ -14155,90 +14200,16 @@ with _page_body_container:
                         with ed_c1: e_edit_desc = st.text_input("Description", value=_clean_str(loaded_exp.get("description"), ""), key=f"ee_desc_{loaded_exp_id}")
                         with ed_c2: e_edit_remarks = st.text_input("Remarks", value=_clean_str(loaded_exp.get("remarks"), ""), key=f"ee_rem_{loaded_exp_id}")
 
-                        linked_payments_df = db_conn.query(
-                            "SELECT id, payment_date, amount_paid, payment_mode, ref_no, paid_to, paid_by, notes FROM expense_payments WHERE expense_id = :eid ORDER BY payment_date DESC, id DESC;",
-                            params={"eid": loaded_exp_id},
-                            ttl="0s",
-                        ) if db_conn is not None else pd.DataFrame()
-
-                        edit_linked_payments = False
-                        edited_payment_updates = []
-                        if not linked_payments_df.empty:
-                            lp_cnt = len(linked_payments_df)
-                            lp_label = (
-                                "Also edit linked payment entry (1 payment found)"
-                                if lp_cnt == 1
-                                else f"Also edit linked payment entries ({lp_cnt} payments found)"
-                            )
-                            edit_linked_payments = st.checkbox(
-                                lp_label,
-                                value=False,
-                                key=f"ee_edit_linked_pay_{loaded_exp_id}",
-                            )
-                            if edit_linked_payments:
-                                for _, lp_row in linked_payments_df.iterrows():
-                                    lp_id = int(lp_row["id"])
-                                    lp_date_val = pd.to_datetime(lp_row["payment_date"]).date() if pd.notna(lp_row.get("payment_date")) else e_edit_date
-                                    lp_amt_val = float(lp_row.get("amount_paid") or 0.0)
-                                    lp_mode_val = _clean_str(lp_row.get("payment_mode"), PAYMENT_MODES[0])
-                                    lp_modes = list(PAYMENT_MODES)
-                                    if lp_mode_val and lp_mode_val not in lp_modes:
-                                        lp_modes.append(lp_mode_val)
-                                    lp_paid_by = _clean_str(lp_row.get("paid_by"), "")
-
-                                    with st.container(border=True):
-                                        st.markdown(
-                                            f"<div style='font-size:13px;font-weight:800;color:#1E2252;margin-bottom:4px;'>💳 Linked Payment #{lp_id}"
-                                            + (f" <span style='font-weight:600;color:#64748B;font-size:11.5px;'>(Paid By: {escape(lp_paid_by)})</span>" if lp_paid_by else "")
-                                            + "</div>",
-                                            unsafe_allow_html=True,
-                                        )
-                                        lpc1, lpc2, lpc3 = st.columns(3, gap="small")
-                                        with lpc1:
-                                            lp_ed_date = st.date_input("Payment Date", value=lp_date_val, key=f"ee_lp_date_{loaded_exp_id}_{lp_id}", format="DD-MM-YYYY")
-                                        with lpc2:
-                                            lp_ed_amt = st.number_input("Amount Paid (₹)", min_value=0.0, value=lp_amt_val, step=10.0, format="%.2f", key=f"ee_lp_amt_{loaded_exp_id}_{lp_id}")
-                                        with lpc3:
-                                            lp_ed_mode = st.selectbox("Payment Mode", lp_modes, index=lp_modes.index(lp_mode_val) if lp_mode_val in lp_modes else 0, key=f"ee_lp_mode_{loaded_exp_id}_{lp_id}")
-
-                                        lpc4, lpc5, lpc6 = st.columns(3, gap="small")
-                                        with lpc4:
-                                            lp_ed_ref = st.text_input("Transaction / UTR Ref No.", value=_clean_str(lp_row.get("ref_no"), ""), key=f"ee_lp_ref_{loaded_exp_id}_{lp_id}")
-                                        with lpc5:
-                                            lp_ed_to = st.text_input("Paid To", value=_clean_str(lp_row.get("paid_to"), ""), key=f"ee_lp_to_{loaded_exp_id}_{lp_id}")
-                                        with lpc6:
-                                            lp_ed_notes = st.text_input("Payment Notes", value=_clean_str(lp_row.get("notes"), ""), key=f"ee_lp_notes_{loaded_exp_id}_{lp_id}")
-
-                                        edited_payment_updates.append({
-                                            "id": lp_id,
-                                            "pdate": lp_ed_date,
-                                            "pamt": float(lp_ed_amt),
-                                            "pmode": lp_ed_mode,
-                                            "pref": lp_ed_ref.strip(),
-                                            "pto": lp_ed_to.strip(),
-                                            "notes": lp_ed_notes.strip(),
-                                        })
-
-                        upd_btn_label = "💾 Update Expense & Payment" if (edit_linked_payments and edited_payment_updates) else "💾 Update Expense"
                         btn_c1, btn_c2 = st.columns([3.5, 1.2], gap="small")
                         with btn_c1:
-                            if st.button(upd_btn_label, type="primary", use_container_width=False, key=f"btn_upd_exp_{loaded_exp_id}"):
+                            if st.button("💾 Update Expense", type="primary", use_container_width=False, key=f"btn_upd_exp_{loaded_exp_id}"):
                                 if e_edit_amount <= 0: st.error("Amount must be greater than 0.")
-                                elif edit_linked_payments and any(p["pamt"] <= 0 for p in edited_payment_updates):
-                                    st.error("Linked payment amount must be greater than 0.")
                                 else:
                                     try:
                                         p_po_id = int(e_edit_po.split("#")[1].split(" ")[0]) if "PO #" in e_edit_po else None
                                         sel_staff = None if e_edit_staff == "Select Staff" else e_edit_staff
                                         with db_conn.session as s:
                                             s.execute(text("UPDATE expenses SET expense_date = :ed, month = :month, expense_type = :et, category = :cat, sub_category = :subcat, description = :desc, total_amount = :amt, attributed_to = :attr, vendor_name = :vendor, staff_name = :staff, purchase_order_id = :poid, status = :stat, remarks = :rem, updated_at = NOW() WHERE id = :id;"), {"ed": e_edit_date, "month": e_edit_month, "et": e_edit_type, "cat": e_edit_cat, "subcat": e_edit_subcat.strip(), "desc": e_edit_desc.strip(), "amt": float(e_edit_amount), "attr": e_edit_attr, "vendor": e_edit_vendor.strip(), "staff": sel_staff, "poid": p_po_id, "stat": e_edit_stat, "rem": e_edit_remarks.strip(), "id": loaded_exp_id})
-
-                                            if edit_linked_payments and edited_payment_updates:
-                                                for lp_upd in edited_payment_updates:
-                                                    s.execute(
-                                                        text("UPDATE expense_payments SET payment_date = :pdate, amount_paid = :pamt, payment_mode = :pmode, ref_no = :pref, paid_to = :pto, notes = :notes WHERE id = :id;"),
-                                                        lp_upd,
-                                                    )
 
                                             if e_edit_subcat.strip().lower() == "salary":
                                                 payout_res = s.execute(
@@ -14266,10 +14237,7 @@ with _page_body_container:
                                             s.commit()
                                         st.session_state.pop("_editing_expense_id", None)
                                         st.cache_data.clear()
-                                        if edit_linked_payments and edited_payment_updates:
-                                            show_success_modal(f"Expense #{loaded_exp_id} and {len(edited_payment_updates)} linked payment(s) updated successfully!")
-                                        else:
-                                            show_success_modal(f"Expense #{loaded_exp_id} updated successfully!")
+                                        show_success_modal(f"Expense #{loaded_exp_id} updated successfully!")
                                     except Exception as e: st.error(f"Could not update expense: {e}")
                         with btn_c2:
                             if st.button("❌ Delete Expense", type="secondary", use_container_width=True, key=f"btn_del_exp_{loaded_exp_id}"):
@@ -15634,9 +15602,10 @@ with _page_body_container:
                         WHERE LOWER(TRIM(COALESCE(sub_category, ''))) = 'monthly food allowance'
                           AND expense_date >= :sdate
                           AND expense_date <= :edate
+                          AND (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(location, 'HOSUR'))) = :active_loc)
                         ORDER BY expense_date DESC, id DESC;
                         """,
-                        params={"sdate": mfa_start, "edate": mfa_end},
+                        params={"sdate": mfa_start, "edate": mfa_end, "active_loc": get_active_location_filter()},
                         ttl="60s"
                     )
 
@@ -15739,20 +15708,24 @@ with _page_body_container:
             exp_ledger_df = pd.DataFrame()
 
             if db_conn is not None:
+                _dues_loc = get_active_location_filter()
                 query_month = """
                 SELECT entry_date, cart_name, staff_name, total_collection
                 FROM daily_cart_entries
-                WHERE entry_date >= :sdate AND entry_date <= :edate AND staff_name IS NOT NULL AND staff_name != '' AND staff_name != 'Select Staff';
+                WHERE entry_date >= :sdate AND entry_date <= :edate
+                  AND staff_name IS NOT NULL AND staff_name != '' AND staff_name != 'Select Staff'
+                  AND (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(city, 'HOSUR'))) = :active_loc);
                 """
-                daily_month_df = db_conn.query(query_month, params={"sdate": m_start_dt, "edate": m_end_dt}, ttl="60s")
+                daily_month_df = db_conn.query(query_month, params={"sdate": m_start_dt, "edate": m_end_dt, "active_loc": _dues_loc}, ttl="60s")
 
                 query_att_m = """
                 SELECT a.staff_id, s.name AS staff_name, a.attendance_date, a.status, a.leave_type, a.reason
                 FROM staff_attendance a
                 JOIN staff s ON a.staff_id = s.id
-                WHERE a.attendance_date >= :sdate AND a.attendance_date <= :edate;
+                WHERE a.attendance_date >= :sdate AND a.attendance_date <= :edate
+                  AND (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(s.location, 'HOSUR'))) = :active_loc);
                 """
-                att_month_df = db_conn.query(query_att_m, params={"sdate": m_start_dt, "edate": m_end_dt}, ttl="60s")
+                att_month_df = db_conn.query(query_att_m, params={"sdate": m_start_dt, "edate": m_end_dt, "active_loc": _dues_loc}, ttl="60s")
 
                 query_labour_payments = """
                 SELECT 
@@ -15760,16 +15733,20 @@ with _page_body_container:
                     e.category, e.sub_category, e.description, e.staff_name, e.attributed_to
                 FROM expense_payments p
                 JOIN expenses e ON p.expense_id = e.id
-                WHERE e.category = 'Labour Charges' AND e.staff_name IS NOT NULL AND e.staff_name != '' AND p.payment_date >= :sdate AND p.payment_date <= :edate;
+                WHERE e.category = 'Labour Charges' AND e.staff_name IS NOT NULL AND e.staff_name != ''
+                  AND p.payment_date >= :sdate AND p.payment_date <= :edate
+                  AND (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(e.location, 'HOSUR'))) = :active_loc);
                 """
-                staff_payments_df = db_conn.query(query_labour_payments, params={"sdate": m_start_dt, "edate": m_end_dt}, ttl="60s")
+                staff_payments_df = db_conn.query(query_labour_payments, params={"sdate": m_start_dt, "edate": m_end_dt, "active_loc": _dues_loc}, ttl="60s")
 
                 query_exp_ledger = """
                 SELECT expense_date, staff_name, sub_category, total_amount 
                 FROM expenses 
-                WHERE category = 'Labour Charges' AND status = 'Paid' AND expense_date >= :sdate AND expense_date <= :edate;
+                WHERE category = 'Labour Charges' AND status = 'Paid'
+                  AND expense_date >= :sdate AND expense_date <= :edate
+                  AND (:active_loc = 'ALL' OR UPPER(TRIM(COALESCE(location, 'HOSUR'))) = :active_loc);
                 """
-                exp_ledger_df = db_conn.query(query_exp_ledger, params={"sdate": m_start_dt, "edate": m_end_dt}, ttl="60s")
+                exp_ledger_df = db_conn.query(query_exp_ledger, params={"sdate": m_start_dt, "edate": m_end_dt, "active_loc": _dues_loc}, ttl="60s")
 
             if staff_df.empty:
                 st.info("No staff records found.")
